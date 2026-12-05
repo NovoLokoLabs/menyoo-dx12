@@ -77,9 +77,10 @@ Extend and customize Menyoo DX12 without recompiling `dxgi.dll`:
 
 ## Tests
 
-Optional portrait vehicle and weapon information cards are supported as local
-PNG packs. See [Information cards](docs/INFO_CARDS.md) for filenames, dimensions,
-cache reload and fallback behavior.
+The bundled portrait information pack includes 599 vehicle cards and 207 weapon
+cards. Enable **Show Item Preview PNGs** to display them. See
+[Information cards](docs/INFO_CARDS.md) for installation, name matching, local
+overrides, cache reload and fallback behavior.
 
 ```powershell
 cargo build --release

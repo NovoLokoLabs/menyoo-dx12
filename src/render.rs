@@ -5929,6 +5929,37 @@ pub fn write_preview_bmp(canvas: &Canvas, path: &std::path::Path) -> std::io::Re
 #[cfg(test)]
 mod tests {
     #[test]
+    fn bundled_portrait_cards_render_in_classic_and_modern() {
+        use super::*;
+        use crate::previews::PreviewKind;
+        let mut state = MenyooState::new();
+        state.is_open = true;
+        state.stuff_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for (kind, name, label) in [
+            (PreviewKind::Vehicle, "Schafter V12", "vehicle"),
+            (PreviewKind::Weapon, "Duke Arms 1922", "weapon"),
+        ] {
+            let spec = PreviewSpec {
+                kind, title: name.into(), subtitle: String::new(), badge: String::new(),
+                exact_slug: crate::previews::slugify(name), hash_hex: String::new(),
+                category_slug: String::new(),
+            };
+            for modern in [false, true] {
+                state.cfg.modern_ui = modern;
+                let mut renderer = MenyooRenderer::new();
+                assert!(renderer.previews.resolve_info_card(&state.stuff_dir, &spec).is_some());
+                renderer.render(&state);
+                renderer.draw_preview_card(&state, &spec, 100, 150, 420);
+                if let Ok(dir) = std::env::var("MENYOO_DUMP_DIR") {
+                    let dir = std::path::PathBuf::from(dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let style = if modern { "modern" } else { "classic" };
+                    write_preview_bmp(&renderer.canvas, &dir.join(format!("card_{label}_{style}.bmp"))).unwrap();
+                }
+            }
+        }
+    }
+    #[test]
     fn portrait_cards_fit_both_sides_and_styles() {
         use super::*;
         use crate::previews::{PreviewKind, write_rgba_png};

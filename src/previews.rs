@@ -232,6 +232,7 @@ pub struct PreviewCache {
     entries: HashMap<PathBuf, (u64, Option<Vec<u32>>)>,
     missing: HashSet<PathBuf>,
     clock: u64,
+    card_indexes: HashMap<PathBuf, HashMap<String, String>>,
 }
 
 impl PreviewCache {
@@ -242,6 +243,7 @@ impl PreviewCache {
         self.entries.clear();
         self.missing.clear();
         self.clock = 0;
+        self.card_indexes.clear();
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -305,6 +307,14 @@ impl PreviewCache {
             candidates.push(base.join(format!("{clean_hex}.png")));
             candidates.push(base.join(format!("0x{clean_hex}.png")));
         }
+        if !fallbacks {
+            let index = self.card_indexes.entry(base.clone()).or_insert_with(|| {
+                load_card_index(&base.join("index.txt"))
+            });
+            if let Some(file) = index.get(&canonical_card_name(&spec.exact_slug)) {
+                candidates.push(base.join(file));
+            }
+        }
         if fallbacks && !spec.category_slug.is_empty() && safe_filename(&spec.category_slug) {
             candidates.push(base.join(format!("{}.png", spec.category_slug)));
         }
@@ -349,6 +359,38 @@ impl PreviewCache {
 
 fn safe_filename(name: &str) -> bool {
     name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn canonical_card_name(name: &str) -> String {
+    let slug = slugify(name);
+    let mut words: Vec<_> = slug.split('_').filter(|w| !w.is_empty()).collect();
+    words.sort_unstable();
+    words.join("_")
+}
+
+fn load_card_index(path: &Path) -> HashMap<String, String> {
+    let mut index = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    // Bounded read; the optional text index is read only once per cache reload.
+    let Ok(file) = std::fs::File::open(path) else { return index; };
+    use std::io::Read;
+    let mut text = String::new();
+    if file.take(512 * 1024).read_to_string(&mut text).is_err() { return index; }
+    for line in text.lines().take(4096) {
+        let Some((name, file)) = line.split_once('=') else { continue; };
+        let name = canonical_card_name(name.trim());
+        let file = file.trim();
+        let Some(stem) = file.strip_suffix(".png") else { continue; };
+        if name.is_empty() || stem.is_empty() || !safe_filename(stem) || ambiguous.contains(&name) {
+            continue;
+        }
+        if let Some(old) = index.get(&name) {
+            if old != file { index.remove(&name); ambiguous.insert(name); }
+        } else {
+            index.insert(name, file.to_owned());
+        }
+    }
+    index
 }
 
 /// Encodes an RGBA8 image (`w * h * 4` bytes) to a valid compressed `.png` file using `zlib-rs`
@@ -415,6 +457,40 @@ mod tests {
             kind, title: "Example".into(), subtitle: String::new(), badge: String::new(),
             exact_slug: "example".into(), hash_hex: "0011223344556677".into(),
             category_slug: "cars".into(),
+        }
+    }
+
+    #[test]
+    fn card_index_matches_word_order_rejects_conflicts_and_paths_and_reloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Cards/vehicles");
+        write_rgba_png(&folder.join("card_one.png"), 1, 1, &[10, 20, 30, 255]).unwrap();
+        let path = folder.join("index.txt");
+        std::fs::write(&path, "Example Sports Car=card_one.png\nconflict=one.png\nconflict=two.png\nunsafe=../outside.png\n").unwrap();
+        let parsed = load_card_index(&path);
+        assert_eq!(parsed.len(), 1);
+        let mut spec = card_spec(PreviewKind::Vehicle);
+        spec.exact_slug = "sports_car_example".into();
+        spec.hash_hex.clear();
+        let mut cache = PreviewCache::default();
+        assert_eq!(cache.resolve_info_card(tmp.path(), &spec).unwrap()[0] & 0xFFFFFF, 0x0A141E);
+        std::fs::write(&path, "").unwrap();
+        assert!(cache.resolve_info_card(tmp.path(), &spec).is_some());
+        cache.clear();
+        assert!(cache.resolve_info_card(tmp.path(), &spec).is_none());
+    }
+
+    #[test]
+    fn bundled_pack_indexes_reference_existing_pngs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/Cards");
+        for (folder, expected) in [("vehicles", 1182), ("weapons", 390)] {
+            let dir = root.join(folder);
+            let index = load_card_index(&dir.join("index.txt"));
+            assert_eq!(index.len(), expected);
+            for file in index.values() {
+                let bytes = std::fs::read(dir.join(file)).unwrap();
+                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
         }
     }
 
