@@ -700,6 +700,8 @@ pub enum Action {
     ApplyFavouriteCoord(usize),
     // Weapon
     GiveTacticalLoadout,
+    ApplyCarriedLoadout(u8),
+    CancelCarriedLoadout,
     GiveAllWeapons,
     RemoveAllWeapons,
     RefillAllAmmo,
@@ -5717,7 +5719,7 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Main-Thread Cheats---"));
                 items.push(MenuItem::option("Replenish Player", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
                 items.push(MenuItem::option("Max All Player Stats", Action::MaxAllPlayerStats, "Maxes Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags!", true));
-                items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
+                items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "Damage proof with health/armor restoration; preserves blood, wounds and dirt. Use Clean Ped manually to wash.", true));
                 items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes player stamina & health silently", true));
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
@@ -8869,20 +8871,13 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Gravity Gun (Aim & Launch)", SubmenuId::GravityGun, "Aim (RMB/LT) to levitate cars, NPCs & props smoothly; Fire (LMB/RT) to launch!", true));
                 items.push(MenuItem::submenu("Vehicle Launch Gun", SubmenuId::VehicleLaunchGun, "Fires live cars nose-first along your crosshair with a safe 10-car cleanup ring!", true));
                 items.push(MenuItem::sep("---Arsenal (Physical Inventory Slots)---"));
-                items.push(MenuItem::option(
-                    "Give Balanced Wheel Loadout",
-                    Action::GiveTacticalLoadout,
-                    "Grants & equips 12 balanced weapons across Pistols, SMGs, Rifles, Shotguns, Heavy & Melee!",
-                    true,
-                ).with_preview_spec(PreviewSpec {
-                    kind: PreviewKind::Weapon,
-                    title: "Balanced Tactical Loadout".into(),
-                    subtitle: "12 Multi-Class Firearms + Max Reserve Ammo".into(),
-                    badge: "LOADOUT".into(),
-                    exact_slug: "balanced_loadout".into(),
-                    hash_hex: String::new(),
-                    category_slug: "rifles".into(),
-                }));
+                for (preset,label) in crate::loadouts::LABELS.iter().enumerate() {
+                    items.push(MenuItem::option(label, Action::ApplyCarriedLoadout(preset as u8),
+                        "Replaces carried firearms with two handguns and two long guns, plus a knife and throwables. Existing tools stay. Weapons are stored one at a time; choose them from the wheel.",true));
+                }
+                items.push(MenuItem::option("Cancel Loadout",Action::CancelCarriedLoadout,"Stops pending grants; already stored weapons stay.",true));
+                let status=hook::weapon_loadout_status();
+                if !status.is_empty(){items.push(MenuItem::tag("Loadout Status",status,"Inventory confirmation from the main game thread.",true));}
                 items.push(MenuItem::option("Refill All Ammo", Action::RefillAllAmmo, "Tops up active clip & carried reserve ammo via secondary ammo inventory!", true));
                 items.push(MenuItem::option("Remove All Weapons", Action::RemoveAllWeapons, "LIVE SwissTable weapon removal clearing carried weapons from CPedInventory!", true));
                 items.push(MenuItem::submenu("NPC Weapons & Combat", SubmenuId::NpcWeaponAssign, "Assign any live weapon directly to Nearest or Nearby World NPCs & disarm safely!", true));
@@ -11890,6 +11885,18 @@ impl MenyooState {
             }
 
             // --- Weapon (Schema v6.0 LIVE!) ---
+            Action::ApplyCarriedLoadout(preset) => {
+                if self.live_weapons.is_empty(){self.rescan_live_weapons(false,false);}
+                if preset==4 && self.live_attachments.is_empty(){self.rescan_live_attachments(false);}
+                match crate::loadouts::build_with_attachments(&self.live_weapons,preset,std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos() as u64).unwrap_or(1),&self.live_attachments) {
+                    Ok(plan)=>{
+                        let message=if hook::start_weapon_loadout(plan){"Preparing loadout. Watch Loadout Status for confirmation."}else{"Wait for the current weapon grant/loadout, or enable the main-thread hook."};
+                        self.push_toast("Loadouts","Status",message,Duration::from_secs(5),true);
+                    }
+                    Err(message)=>self.push_toast("Loadouts","Unavailable",&message,Duration::from_secs(6),false),
+                }
+            }
+            Action::CancelCarriedLoadout=>hook::cancel_weapon_loadout(),
             Action::GiveTacticalLoadout => {
                 if self.live_weapons.is_empty() {
                     self.rescan_live_weapons(false, false);

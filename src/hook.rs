@@ -3680,7 +3680,7 @@ pub fn spooner_hud_snapshot() -> SpoonerHudInfo {
 
 /// Queues a batch of `(weapon_hash32, award_hash32, ammo_award_hash32)` triples to be granted smoothly (4 per main-thread tick).
 pub fn enqueue_give_weapon_list(items: &[(u32, u32, u32)]) -> bool {
-    if !is_installed() || items.is_empty() {
+    if !is_installed() || items.is_empty() || LOADOUT_ACTIVE.load(Ordering::Acquire) {
         return false;
     }
     let mut q = WEAPON_GIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -5274,7 +5274,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_ped = HAS_PENDING_PED.load(Ordering::Relaxed);
     let pending_ped_q = HAS_PED_SPAWN_QUEUE.load(Ordering::Relaxed);
     let pending_escort = HAS_PENDING_ESCORT.load(Ordering::Relaxed);
-    let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed);
+    let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed) || LOADOUT_ACTIVE.load(Ordering::Acquire);
     let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
     let has_plugins = crate::plugins::has_loaded_plugins();
     let has_scripts = crate::scripts::has_running_scripts();
@@ -5506,6 +5506,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let t_wep0 = Instant::now();
     if pending_weps {
         step_weapon_give_queue(base, &rvas);
+        step_carried_loadout(base, &rvas);
     }
     if need_wep_equip {
         step_pending_weapon_equip(base, &rvas);
@@ -5916,6 +5917,23 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
     0
 }
 
+fn restore_ped_health_without_washing(base: u64, rvas: &RvaTable, ped: u64) {
+    if let Some((cur, max)) = read_ped_health(base, rvas, ped)
+        && cur > 0.0
+        && cur < max
+        && rvas.fn_health_comp_set_health != 0
+    {
+        let get: extern "system" fn(u64, u8) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
+        let hc = get(ped, 0);
+        if hc > 0x10000 {
+            let set: extern "system" fn(u64, f32, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
+            set(hc, max, 0);
+        }
+    }
+}
+
 fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -5925,11 +5943,7 @@ fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
         DIAG_PED_PROOF_COMP.store(comp, Ordering::Relaxed);
     }
     if enable {
-        if rvas.fn_ped_replenish_silent != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-            f(ped);
-        }
+        restore_ped_health_without_washing(base,rvas,ped);
         if rvas.fn_ped_replenish_armor != 0 {
             let f: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
@@ -7316,6 +7330,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             {
                 return;
             }
+            if LOADOUT_ACTIVE.load(Ordering::Acquire) { cancel_weapon_loadout(); }
             give_single_weapon(base, rvas, hash32, award_hash32, ammo_award_hash32, equip);
         }
         MainThreadCmd::GiveLoadout(loadout_hash32) => {
@@ -14849,11 +14864,7 @@ fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
             rep_st(comp);
         }
     }
-    if rvas.fn_ped_replenish_silent != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-        f(ped);
-    }
+
 }
 
 /// Full GTA Survival Replenish: Health, Armor, Metabolism Exhaustion Reset, Stamina,
@@ -14865,11 +14876,7 @@ fn apply_ped_replenish_all_cores(base: u64, rvas: &RvaTable) {
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
         return;
     };
-    if rvas.fn_ped_replenish_silent != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-        f(ped);
-    }
+    restore_ped_health_without_washing(base,rvas,ped);
     if rvas.fn_ped_replenish_armor != 0 {
         let f: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
@@ -18403,6 +18410,9 @@ fn apply_set_active_weapon_clip(base: u64, rvas: &RvaTable, clip: i32) {
 /// hash directly onto the player's held weapon `CObject*` via `wep_get_attach_comp` +
 /// `wep_comp_list_add` / `wep_comp_list_remove` + `wep_comp_apply`!
 fn apply_weapon_phys_comp(base: u64, rvas: &RvaTable, comp_hash32: u32, remove: bool) -> bool {
+    apply_weapon_phys_comp_targets(base,rvas,comp_hash32,remove,&collect_equipped_weapon_objects(base,rvas))
+}
+fn apply_weapon_phys_comp_targets(base:u64,rvas:&RvaTable,comp_hash32:u32,remove:bool,objects:&[u64])->bool {
     let list_rva = if remove {
         rvas.fn_wep_comp_list_remove
     } else {
@@ -18435,7 +18445,7 @@ fn apply_weapon_phys_comp(base: u64, rvas: &RvaTable, comp_hash32: u32, remove: 
         unsafe { std::mem::transmute((base + rvas.fn_wep_get_attach_comp) as usize) };
     let apply_fn: extern "system" fn(u64, *const u8) =
         unsafe { std::mem::transmute((base + rvas.fn_wep_comp_apply) as usize) };
-    for obj in collect_equipped_weapon_objects(base, rvas) {
+    for &obj in objects {
         let Some(eid) = trainer::safe_read::<u32>((obj + rvas.ped_entity_id) as usize) else {
             continue;
         };
@@ -32303,4 +32313,245 @@ mod tests {
         assert_eq!(MOCK_SET_WANTED_CALLED.load(Ordering::Relaxed), 0);
         assert_eq!(wanted_points_diag(0, &RvaTable::default()), (0, 0));
     }
+}
+
+struct CarriedLoadout {
+    plan: crate::loadouts::Plan,
+    owner: u64,
+    clear_next: usize,
+    next: usize,
+    waiting: Option<(u32, bool, u64)>,
+    attachment_next: usize,
+    attachment_deadline: u64,
+}
+static LOADOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CARRIED_LOADOUT: Mutex<Option<CarriedLoadout>> = Mutex::new(None);
+static LOADOUT_STATUS: Mutex<String> = Mutex::new(String::new());
+fn set_loadout_status(text: String) {
+    if let Ok(mut s) = LOADOUT_STATUS.lock() {
+        *s = text;
+    }
+}
+pub fn weapon_loadout_status() -> String {
+    LOADOUT_STATUS
+        .try_lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+pub fn cancel_weapon_loadout() {
+    LOADOUT_ACTIVE.store(false, Ordering::Release);
+    if let Ok(mut j) = CARRIED_LOADOUT.lock() {
+        *j = None;
+    }
+    set_loadout_status("Stopped; already stored weapons remain.".into());
+}
+pub fn start_weapon_loadout(plan: crate::loadouts::Plan) -> bool {
+    if !is_installed()
+        || HAS_WEAPON_QUEUE.load(Ordering::Relaxed)
+        || LOADOUT_ACTIVE.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    if let Ok(mut job) = CARRIED_LOADOUT.lock() {
+        *job = Some(CarriedLoadout {
+            plan,
+            owner: 0,
+            clear_next: 0,
+            next: 0,
+            waiting: None,
+            attachment_next: 0,
+            attachment_deadline: 0,
+        });
+        LOADOUT_ACTIVE.store(true, Ordering::Release);
+        set_loadout_status("Preparing carried weapon slots...".into());
+        true
+    } else {
+        false
+    }
+}
+fn step_carried_loadout(base: u64, rvas: &RvaTable) {
+    if !LOADOUT_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut slot) = CARRIED_LOADOUT.try_lock() else {
+        return;
+    };
+    let Some(job) = slot.as_mut() else {
+        LOADOUT_ACTIVE.store(false, Ordering::Release);
+        return;
+    };
+    let result = advance_carried_loadout(base, rvas, job);
+    if let Err(message) = result {
+        set_loadout_status(message);
+        *slot = None;
+        LOADOUT_ACTIVE.store(false, Ordering::Release);
+    }
+}
+fn advance_carried_loadout(
+    base: u64,
+    rvas: &RvaTable,
+    job: &mut CarriedLoadout,
+) -> Result<(), String> {
+    let Some((ped, _, inv)) = read_local_ped_inventory_alt(base, rvas) else {
+        return Err("Stopped: no live player inventory.".into());
+    };
+    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
+        return Err("Loadouts require a human character.".into());
+    }
+    if job.owner == 0 {
+        job.owner = ped;
+    }
+    if ped != job.owner {
+        return Err("Stopped: character changed.".into());
+    }
+    if rvas.fn_inv_add_weapon == 0
+        || rvas.fn_inv_remove_item_by_guid == 0
+        || rvas.inv_item_def_off == 0
+    {
+        return Err("Stopped: required inventory functions are unavailable.".into());
+    }
+    if job.plan.items.iter().any(|i| i.suppressor.is_some())
+        && (rvas.fn_wep_get_attach_comp == 0
+            || rvas.fn_wep_comp_list_add == 0
+            || rvas.fn_wep_comp_apply == 0
+            || rvas.fn_get_ped_held_weapon_obj == 0)
+    {
+        return Err(
+            "Stopped: suppressor mounting functions unavailable; existing weapons kept.".into(),
+        );
+    }
+    let now = mono_now_ms();
+    if let Some((hash, removing, deadline)) = job.waiting {
+        let present = find_inventory_item_guid(rvas, inv, hash).is_some();
+        if present == removing {
+            if now >= deadline {
+                return Err(format!(
+                    "Stopped: inventory did not confirm {} 0x{hash:08X}.",
+                    if removing { "removal of" } else { "storage of" }
+                ));
+            }
+            return Ok(());
+        }
+        if !removing {
+            if let Ok(mut hist) = GRANTED_WEP_HASHES.try_lock() {
+                if !hist.contains(&hash) && hist.len() < 128 {
+                    hist.push(hash);
+                }
+            }
+        }
+        job.waiting = None;
+    }
+    // Clear only old firearms/bulky hand weapons. Keep knives, throwables and equipment.
+    if let Some(&hash) = job.plan.clear.get(job.clear_next) {
+        job.clear_next += 1;
+        if let Some(guid) = find_inventory_item_guid(rvas, inv, hash) {
+            let remove: extern "system" fn(u64, *mut u32, *const [u64; 2], i64, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize) };
+            let mut tx = 0;
+            remove(inv, &mut tx, &guid, 1, rvas.remove_weapon_reason);
+            if tx == 0 {
+                return Err(format!("Stopped: could not free weapon slot 0x{hash:08X}."));
+            }
+            job.waiting = Some((hash, true, now.saturating_add(2000)));
+        }
+        return Ok(());
+    }
+    if job.next == 0 {
+        if let Ok(mut hist) = GRANTED_WEP_HASHES.try_lock() {
+            hist.retain(|hash| !job.plan.clear.contains(hash));
+        }
+    }
+    let Some(item) = job.plan.items.get(job.next) else {
+        let fitting: Vec<_> = job
+            .plan
+            .items
+            .iter()
+            .filter_map(|i| i.suppressor.map(|c| (i.hash, c)))
+            .collect();
+        let Some(&(weapon, component)) = fitting.get(job.attachment_next) else {
+            return Err(format!(
+                "Loadout stored: {} items{}. Select from the wheel.",
+                job.next,
+                if fitting.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {} suppressor mount requests sent", fitting.len())
+                }
+            ));
+        };
+        if job.attachment_deadline == 0 {
+            job.attachment_deadline = now.saturating_add(4000);
+        }
+        if now >= job.attachment_deadline {
+            return Err(format!(
+                "Weapons stored; suppressor fitting stopped at 0x{weapon:08X}. Check that weapon."
+            ));
+        }
+        set_loadout_status(format!(
+            "Fitting suppressor {} / {}...",
+            job.attachment_next + 1,
+            fitting.len()
+        ));
+        if !force_equip_weapon_in_hand(base, rvas, ped, weapon) {
+            return Ok(());
+        }
+        let current_hash = get_active_weapon_mgr_and_cur(base, rvas)
+            .and_then(|(_, cur)| trainer::safe_read::<u64>((cur + rvas.wep_item_info_off) as usize))
+            .filter(|&info| info > 0x10000)
+            .and_then(|info| trainer::safe_read::<u32>((info + rvas.item_info_hash) as usize));
+        if current_hash != Some(weapon) {
+            return Ok(());
+        }
+
+        let Some(handle) = get_entity_script_handle(base, rvas, ped) else {
+            return Ok(());
+        };
+        let held: extern "system" fn(*const trainer::ScriptHandle) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_held_weapon_obj) as usize) };
+        let object = held(&handle);
+        if object > 0x10000
+            && apply_weapon_phys_comp_targets(base, rvas, component, false, &[object])
+        {
+            job.attachment_next += 1;
+            job.attachment_deadline = 0;
+        }
+        return Ok(());
+    };
+    let hash = item.hash;
+    job.next += 1;
+    if find_inventory_item_guid(rvas, inv, hash).is_some() {
+        return Ok(());
+    }
+    // Same on-person descriptor as our previous trainer: no overflow bypass and no equip churn.
+    let query = trainer::safe_read::<u64>((inv + 0x198) as usize)
+        .filter(|&p| p > 0x10000)
+        .ok_or("Stopped: inventory destination is unavailable.")?;
+    let vt = trainer::safe_read::<u64>(query as usize)
+        .filter(|&p| p > 0x10000)
+        .ok_or("Stopped: inventory destination vtable is unavailable.")?;
+    let address = trainer::safe_read::<u64>((vt + 8) as usize)
+        .filter(|&p| p >= base && p < base + 0x10000000)
+        .ok_or("Stopped: inventory destination ID function is unavailable.")?;
+    let get_id: extern "system" fn(u64) -> u32 = unsafe { std::mem::transmute(address as usize) };
+    let destination = get_id(query);
+    let desc = crate::loadouts::give_request(hash, destination, item.ammo);
+    let callback = trainer::InvZeroCallback::default();
+    let mut tx = 0;
+    let add: extern "system" fn(
+        u64,
+        *mut u32,
+        *const trainer::WeaponAddDesc,
+        *const trainer::InvZeroCallback,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon) as usize) };
+    add(inv + 0x190, &mut tx, &desc, &callback);
+    if tx == 0 {
+        return Err(format!("Stopped: weapon 0x{hash:08X} was refused."));
+    }
+    job.waiting = Some((hash, false, now.saturating_add(2000)));
+    set_loadout_status(format!(
+        "Storing {} / {}...",
+        job.next,
+        job.plan.items.len()
+    ));
+    Ok(())
 }
