@@ -273,7 +273,10 @@ impl PreviewCache {
     /// 5. `Previews/<folder>/default.png`
     pub fn resolve(&mut self, stuff_dir: &Path, spec: &PreviewSpec) -> Option<&[u32]> {
         let base = stuff_dir.join("Previews").join(spec.kind.folder());
-        self.resolve_at(base, spec, PREVIEW_W, PREVIEW_H, true)
+        // Decorative category artwork must not impersonate an individual item
+        // (for example, a generic sniper picture beside "Claw Hammer").
+        let generic_art = !matches!(spec.kind, PreviewKind::Vehicle | PreviewKind::Weapon);
+        self.resolve_at(base, spec, PREVIEW_W, PREVIEW_H, generic_art)
     }
 
     /// Optional, pre-rendered vehicle/weapon information cards. Only exact item
@@ -284,6 +287,16 @@ impl PreviewCache {
         }
         let base = stuff_dir.join("Cards").join(spec.kind.folder());
         self.resolve_at(base, spec, INFO_CARD_W, INFO_CARD_H, false)
+    }
+
+    /// Exact online model references have no invented performance metadata.
+    /// They are bundled PNGs: there is no runtime network access.
+    pub fn resolve_online_art(&mut self, stuff_dir: &Path, spec: &PreviewSpec) -> Option<&[u32]> {
+        if !matches!(spec.kind, PreviewKind::Vehicle | PreviewKind::Weapon) {
+            return None;
+        }
+        let base = stuff_dir.join("Cards/online").join(spec.kind.folder());
+        self.resolve_at(base, spec, PREVIEW_W, PREVIEW_H, false)
     }
 
     fn resolve_at(
@@ -483,7 +496,7 @@ mod tests {
     #[test]
     fn bundled_pack_indexes_reference_existing_pngs() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/Cards");
-        for (folder, expected) in [("vehicles", 1182), ("weapons", 390)] {
+        for (folder, expected) in [("vehicles", 1192), ("weapons", 391)] {
             let dir = root.join(folder);
             let index = load_card_index(&dir.join("index.txt"));
             assert_eq!(index.len(), expected);
@@ -492,6 +505,24 @@ mod tests {
                 assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
             }
         }
+    }
+
+    #[test]
+    fn exact_online_art_does_not_use_a_category_placeholder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Cards/online/weapons");
+        write_rgba_png(&folder.join("cars.png"), 1, 1, &[255, 0, 0, 255]).unwrap();
+        let spec = card_spec(PreviewKind::Weapon);
+        let mut cache = PreviewCache::default();
+        assert!(cache.resolve_online_art(tmp.path(), &spec).is_none());
+        write_rgba_png(&tmp.path().join("Previews/weapons/cars.png"), 1, 1, &[255, 0, 0, 255]).unwrap();
+        write_rgba_png(&tmp.path().join("Previews/weapons/default.png"), 1, 1, &[255, 0, 0, 255]).unwrap();
+        assert!(cache.resolve(tmp.path(), &spec).is_none());
+        write_rgba_png(&folder.join("example.png"), 1, 1, &[0, 255, 0, 255]).unwrap();
+        cache.clear();
+        let pixels = cache.resolve_online_art(tmp.path(), &spec).unwrap();
+        assert_eq!(pixels.len(), PREVIEW_W * PREVIEW_H);
+        assert_eq!(pixels[0] & 0xFFFFFF, 0x00FF00);
     }
 
     #[test]

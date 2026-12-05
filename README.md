@@ -81,6 +81,8 @@ The bundled portrait information pack includes 599 vehicle cards and 207 weapon
 cards. Enable **Show Item Preview PNGs** to display them. See
 [Information cards](docs/INFO_CARDS.md) for installation, name matching, local
 overrides, cache reload and fallback behavior.
+Another 68 online model references fill image gaps, with explicit source credits
+and no fabricated performance values.
 
 ```powershell
 cargo build --release

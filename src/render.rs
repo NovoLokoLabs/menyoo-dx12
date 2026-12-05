@@ -4103,6 +4103,31 @@ impl MenyooRenderer {
             self.canvas.blit_argb_rounded(x, y, INFO_CARD_W, INFO_CARD_H, 12.0, px);
             return;
         }
+        if let Some(px) = self.previews.resolve_online_art(&state.stuff_dir, spec) {
+            let w = INFO_CARD_W as i32;
+            let h = INFO_CARD_H as i32;
+            let x = if menu_x + menu_w + w + 28 < CANVAS_W as i32 {
+                menu_x + menu_w + 18
+            } else { (menu_x - w - 18).max(12) };
+            let y = header_y.clamp(24, CANVAS_H as i32 - h - 24);
+            self.canvas.draw_soft_shadow(x, y, w, h, 12.0, 0, 10, 16.0, 150);
+            self.canvas.fill_rounded_rect(x, y, w, h, 12.0, Rgba::new(32, 28, 25, 255));
+            self.canvas.blit_argb_rounded(x, y, PREVIEW_W, PREVIEW_H, 12.0, px);
+            let title = fit_text_ellipsis(&mut self.text, &spec.title, MenuFont::Arial, 19, true, w - 32);
+            let subtitle = fit_text_ellipsis(&mut self.text, &spec.subtitle, MenuFont::Arial, 12, false, w - 32);
+            for (text, dy, size, bold) in [
+                ("MODEL REFERENCE", 206, 12, true),
+                (title.as_str(), 242, 19, true),
+                (subtitle.as_str(), 280, 12, false),
+                ("Combat stats not supplied", 372, 14, false),
+                ("Online model render; variants may differ", 404, 12, false),
+                ("Artwork: Mic Scripts / Rockstar Games", 480, 11, false),
+            ] {
+                self.text.draw(&mut self.canvas, text, x + 16, y + dy, MenuFont::Arial,
+                    size, bold, Rgba::new(255, 240, 212, 255), None);
+            }
+            return;
+        }
         let cfg = &state.cfg;
         let card_w = PREVIEW_W as i32 + 20;
         let card_h = 34 + PREVIEW_H as i32 + 54;
@@ -5938,6 +5963,8 @@ mod tests {
         for (kind, name, label) in [
             (PreviewKind::Vehicle, "Schafter V12", "vehicle"),
             (PreviewKind::Weapon, "Duke Arms 1922", "weapon"),
+            (PreviewKind::Vehicle, "Western Pulsebike", "online_vehicle"),
+            (PreviewKind::Weapon, "Fillet Knife", "online_weapon"),
         ] {
             let spec = PreviewSpec {
                 kind, title: name.into(), subtitle: String::new(), badge: String::new(),
@@ -5947,7 +5974,8 @@ mod tests {
             for modern in [false, true] {
                 state.cfg.modern_ui = modern;
                 let mut renderer = MenyooRenderer::new();
-                assert!(renderer.previews.resolve_info_card(&state.stuff_dir, &spec).is_some());
+                assert!(renderer.previews.resolve_info_card(&state.stuff_dir, &spec).is_some()
+                    || renderer.previews.resolve_online_art(&state.stuff_dir, &spec).is_some());
                 renderer.render(&state);
                 renderer.draw_preview_card(&state, &spec, 100, 150, 420);
                 if let Ok(dir) = std::env::var("MENYOO_DUMP_DIR") {

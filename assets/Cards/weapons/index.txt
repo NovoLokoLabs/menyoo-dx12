@@ -254,6 +254,7 @@ chapter_final_shortstraw=card_bdff5e1875589c0406f2.png
 chronic_vatra=card_61f8c42fe0a178e0419f.png
 city_heathen_hillinger_vice=card_17715d99e21cdfe0839e.png
 city_heathen_vice=card_17715d99e21cdfe0839e.png
+claw_hammer=card_03c0d8ea6145b30bc7fa.png
 club_golf=card_ba004d73a60809b86c34.png
 coil_shocker=card_3aed0dc1ef20efcec6f3.png
 combat_knife=card_f63a09ee1eef81b2ba14.png
