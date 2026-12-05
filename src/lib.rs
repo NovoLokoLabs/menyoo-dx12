@@ -3065,3 +3065,16 @@ mod tests {
         assert_eq!(compute_freecam_roll_input(false, false, r1_left_mask), 0);
     }
 }
+
+/// Controller adapter requests use the existing UI mutex and main-thread command queue.
+pub fn controller_toggle_menu() {
+    if enabled() {
+        if let Ok(mut rt) = runtime().try_lock() { rt.state.toggle_open(true); }
+    }
+}
+pub fn controller_repair_vehicle() {
+    if enabled() {
+        let _ = hook::enqueue(hook::MainThreadCmd::SetVehicleDirtLevel(0.0));
+        let _ = hook::enqueue(hook::MainThreadCmd::VehicleRepairSilent);
+    }
+}

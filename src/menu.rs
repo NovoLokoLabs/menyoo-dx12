@@ -4764,6 +4764,7 @@ impl MenyooState {
             player_invincible: self.player_invincible,
             player_never_wanted: self.player_never_wanted,
             player_inf_stamina: self.player_inf_stamina,
+            player_inf_cores_special: self.player_inf_cores_special,
             player_no_ragdoll: self.player_no_ragdoll,
             disable_clone_key: self.disable_clone_key,
             disable_veh_tracker: self.disable_veh_tracker,
@@ -4842,6 +4843,7 @@ impl MenyooState {
             let _ = hook::enqueue(MainThreadCmd::ClearWantedIfActive);
         }
         self.player_inf_stamina = p.player_inf_stamina;
+        self.player_inf_cores_special = p.player_inf_cores_special;
         self.player_no_ragdoll = p.player_no_ragdoll;
         self.disable_clone_key = p.disable_clone_key;
         let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
@@ -6357,7 +6359,7 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::option(
-                    "Speak / Bark / Roar Now",
+                    "Speak / Bark / Roar Now [R3: Random]",
                     Action::PedVocalizeNow,
                     "Plays the selected NPC ambient voice line or Animal vocalization/pain roar safely on main thread!",
                     true,
@@ -7051,7 +7053,7 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::option(
-                    "Speak / Bark / Roar Now",
+                    "Speak / Bark / Roar Now [R3: Random]",
                     Action::PedVocalizeNow,
                     "Plays the selected NPC speech line or Animal vocalization/pain roar!",
                     true,
@@ -7109,7 +7111,7 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::option(
-                    "Bark / Growl / Roar Now",
+                    "Bark / Growl / Roar Now [R3: Random]",
                     Action::PedVocalizeNow,
                     "Triggers authentic animal vocalization / pain sound on your current animal ped!",
                     true,

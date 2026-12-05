@@ -1513,6 +1513,7 @@ pub struct StartupPreset {
     pub player_invincible: bool,
     pub player_never_wanted: bool,
     pub player_inf_stamina: bool,
+    pub player_inf_cores_special: bool,
     pub player_no_ragdoll: bool,
     pub disable_clone_key: bool,
     pub disable_veh_tracker: bool,
@@ -1549,6 +1550,7 @@ impl Default for StartupPreset {
             player_invincible: false,
             player_never_wanted: false,
             player_inf_stamina: false,
+            player_inf_cores_special: false,
             player_no_ragdoll: false,
             disable_clone_key: false,
             disable_veh_tracker: false,
@@ -1675,6 +1677,7 @@ impl StartupPreset {
                 ("cheats", "player_invincible") => p.player_invincible = b(),
                 ("cheats", "player_never_wanted") => p.player_never_wanted = b(),
                 ("cheats", "player_inf_stamina") => p.player_inf_stamina = b(),
+                ("cheats", "player_inf_cores_special") => p.player_inf_cores_special = b(),
                 ("cheats", "player_no_ragdoll") => p.player_no_ragdoll = b(),
                 ("cheats", "disable_clone_key") => p.disable_clone_key = b(),
                 ("cheats", "disable_veh_tracker") => p.disable_veh_tracker = b(),
@@ -1737,6 +1740,7 @@ impl StartupPreset {
              player_invincible = {}\n\
              player_never_wanted = {}\n\
              player_inf_stamina = {}\n\
+             player_inf_cores_special = {}\n\
              player_no_ragdoll = {}\n\
              disable_clone_key = {}\n\
              disable_veh_tracker = {}\n\
@@ -1768,6 +1772,7 @@ impl StartupPreset {
             b(self.player_invincible),
             b(self.player_never_wanted),
             b(self.player_inf_stamina),
+            b(self.player_inf_cores_special),
             b(self.player_no_ragdoll),
             b(self.disable_clone_key),
             b(self.disable_veh_tracker),
@@ -1947,6 +1952,7 @@ mod tests {
             player_invincible: true,
             player_never_wanted: true,
             player_inf_stamina: true,
+            player_inf_cores_special: true,
             player_no_ragdoll: true,
             disable_clone_key: true,
             disable_veh_tracker: true,

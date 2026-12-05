@@ -6542,6 +6542,7 @@ fn step_extra_powers_and_photo_freeze(
     {
         step_pending_mission_ui_replay(base, rvas);
     }
+    step_r3_vocalization(base, rvas, menu_open);
     if ACTIVE_MELEE_BURST_TICKS.load(Ordering::Relaxed) > 0
         || (NPC_ANIMAL_ATTACK_HOTKEY.load(Ordering::Relaxed)
             && (IS_ANIMAL_PLAYER.load(Ordering::Relaxed) || is_player_custom_skin_active()))
@@ -28978,6 +28979,21 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     DIAG_COMBAT_TASKS_ISSUED.fetch_add(1, Ordering::Relaxed);
     ACTIVE_MELEE_TARGET.store(target, Ordering::Relaxed);
     ACTIVE_MELEE_BURST_TICKS.store(110, Ordering::Release);
+}
+
+// Independent vocal shortcut: no changes to upstream attack logic.
+fn step_r3_vocalization(base: u64, rvas: &RvaTable, menu_open: bool) {
+    static WAS_DOWN: AtomicBool = AtomicBool::new(false);
+    let down = pad_btn(0x2000); // R3 / right-stick click
+    let fresh = down && !WAS_DOWN.swap(down, Ordering::Relaxed);
+    if !down { WAS_DOWN.store(false, Ordering::Relaxed); }
+    let animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
+    if fresh && !menu_open && (animal || is_player_custom_skin_active()) {
+        let random = next_wave2_rng();
+        let (style, pain) = if animal { (10, (random % 14) as u32) }
+            else { (1 + (random % 9) as u8, 0) };
+        apply_ped_vocalize(base, rvas, style, pain);
+    }
 }
 
 fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {

@@ -3305,3 +3305,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn MenyooControllerMenuOpen() -> u32 { u32::from(menyoo_dx12::is_open()) }
+#[unsafe(no_mangle)]
+pub extern "system" fn MenyooControllerToggleMenu() { menyoo_dx12::controller_toggle_menu(); }
+#[unsafe(no_mangle)]
+pub extern "system" fn MenyooControllerRepairVehicle() { menyoo_dx12::controller_repair_vehicle(); }
