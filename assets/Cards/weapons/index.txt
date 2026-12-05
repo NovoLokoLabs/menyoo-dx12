@@ -248,6 +248,7 @@ bzi_spangled_vatra=card_49f8d8c0ef4c1f6314bf.png
 bzi_vatra=card_a4a8baaef2170f87a298.png
 caminos_k17_klose_signature=card_831284bb73544853361c.png
 caminos_k17_signature=card_831284bb73544853361c.png
+can_gas=card_6f5505eb840f82f93bd3.png
 can_jerry=card_6f5505eb840f82f93bd3.png
 chapter_final_keen_mason_shortstraw=card_bdff5e1875589c0406f2.png
 chapter_final_shortstraw=card_bdff5e1875589c0406f2.png

@@ -46,21 +46,17 @@ def render(row):
     draw.text((20, 274), row["class"].upper(), font=font(12, True), fill=MUTED)
     if row.get("source"):
         damage = row.get("damage", "Not supplied")
-        label = "BASE DAMAGE" if not row["unique"] else "BASE MODEL DAMAGE*"
+        label = "BASE DAMAGE" if not row["unique"] else "BASE MODEL DAMAGE"
     else:
         damage = f'{row["rating"]:g}/10' if row.get("rating") is not None else "Not supplied"
         label = "DAMAGE RATING (PACK)"
     draw.text((20, 300), label, font=font(12, True), fill=MUTED)
     draw.text((20, 318), damage, font=font(22, True), fill=INK)
     draw.text((20, 352), "ACTION / FIRE MODE", font=font(12, True), fill=MUTED)
-    draw.text((20, 370), row.get("mode", "Not verified"), font=font(17, True), fill=INK)
-    draw.text((20, 397), "FIRE RATE: " + (str(row["rpm"]) + " RPM" if row.get("rpm") else "Not verified"), font=font(13), fill=MUTED)
+    draw.text((20, 370), row["mode"], font=font(21, True), fill=INK)
     draw.text((20, 430), "REAL-LIFE INSPIRATION", font=font(12, True), fill=MUTED)
     for i, line in enumerate(lines(draw, row.get("realLife") or "Not supplied", 15)[:3]):
         draw.text((20, 449 + 19*i), line, font=font(15), fill=INK)
-    foot = "*Base model only; variant damage unverified" if row["unique"] and row.get("source") else "Base values; attachments / distance can affect hits"
-    draw.text((20, 528), foot, font=font(10), fill=MUTED)
-    draw.text((20, 549), "Stats: Mic Scripts | Inspiration: supplied pack", font=font(10), fill=MUTED)
     draw.rounded_rectangle((1, 1, 358, 574), radius=18, outline="#51473e", width=2)
     card.save(path, optimize=True)
 

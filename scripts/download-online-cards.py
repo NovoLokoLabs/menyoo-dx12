@@ -41,7 +41,8 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, help="Use already downloaded WEBP references")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1] / "assets" / "Cards"
-    rows = json.loads((root / "online-sources.json").read_text())
+    rows = [row for row in json.loads((root / "online-sources.json").read_text())
+            if row.get("status", "approved") == "approved" and row.get("image_url")]
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(lambda row: download(row, root, args.cache), rows))
     print(f"Prepared {len(results)} online model-reference PNGs")

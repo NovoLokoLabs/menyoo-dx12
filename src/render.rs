@@ -4116,12 +4116,8 @@ impl MenyooRenderer {
             let title = fit_text_ellipsis(&mut self.text, &spec.title, MenuFont::Arial, 19, true, w - 32);
             let subtitle = fit_text_ellipsis(&mut self.text, &spec.subtitle, MenuFont::Arial, 12, false, w - 32);
             for (text, dy, size, bold) in [
-                ("MODEL REFERENCE", 206, 12, true),
                 (title.as_str(), 242, 19, true),
                 (subtitle.as_str(), 280, 12, false),
-                ("Combat stats not supplied", 372, 14, false),
-                ("Online model render; variants may differ", 404, 12, false),
-                ("Artwork: Mic Scripts / Rockstar Games", 480, 11, false),
             ] {
                 self.text.draw(&mut self.canvas, text, x + 16, y + dy, MenuFont::Arial,
                     size, bold, Rgba::new(255, 240, 212, 255), None);
@@ -5963,8 +5959,8 @@ mod tests {
         for (kind, name, label) in [
             (PreviewKind::Vehicle, "Schafter V12", "vehicle"),
             (PreviewKind::Weapon, "Duke Arms 1922", "weapon"),
-            (PreviewKind::Vehicle, "Western Pulsebike", "online_vehicle"),
-            (PreviewKind::Weapon, "Fillet Knife", "online_weapon"),
+            (PreviewKind::Vehicle, "Hauners Cargobob", "mapped_vehicle"),
+            (PreviewKind::Weapon, "Gas Can", "mapped_weapon"),
         ] {
             let spec = PreviewSpec {
                 kind, title: name.into(), subtitle: String::new(), badge: String::new(),

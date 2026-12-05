@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn bundled_pack_indexes_reference_existing_pngs() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/Cards");
-        for (folder, expected) in [("vehicles", 1192), ("weapons", 391)] {
+        for (folder, expected) in [("vehicles", 1198), ("weapons", 392)] {
             let dir = root.join(folder);
             let index = load_card_index(&dir.join("index.txt"));
             assert_eq!(index.len(), expected);
