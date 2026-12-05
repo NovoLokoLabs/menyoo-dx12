@@ -12,6 +12,9 @@ use super::postfx::load_png_backdrop;
 
 pub const PREVIEW_W: usize = 320;
 pub const PREVIEW_H: usize = 180;
+/// Portrait information cards preserve the 360x576 aspect ratio of local packs.
+pub const INFO_CARD_W: usize = 320;
+pub const INFO_CARD_H: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PreviewKind {
@@ -268,11 +271,32 @@ impl PreviewCache {
     /// 5. `Previews/<folder>/default.png`
     pub fn resolve(&mut self, stuff_dir: &Path, spec: &PreviewSpec) -> Option<&[u32]> {
         let base = stuff_dir.join("Previews").join(spec.kind.folder());
+        self.resolve_at(base, spec, PREVIEW_W, PREVIEW_H, true)
+    }
+
+    /// Optional, pre-rendered vehicle/weapon information cards. Only exact item
+    /// names or hashes match: a category image must never supply another item's stats.
+    pub fn resolve_info_card(&mut self, stuff_dir: &Path, spec: &PreviewSpec) -> Option<&[u32]> {
+        if !matches!(spec.kind, PreviewKind::Vehicle | PreviewKind::Weapon) {
+            return None;
+        }
+        let base = stuff_dir.join("Cards").join(spec.kind.folder());
+        self.resolve_at(base, spec, INFO_CARD_W, INFO_CARD_H, false)
+    }
+
+    fn resolve_at(
+        &mut self,
+        base: PathBuf,
+        spec: &PreviewSpec,
+        width: usize,
+        height: usize,
+        fallbacks: bool,
+    ) -> Option<&[u32]> {
         let mut candidates = Vec::<PathBuf>::with_capacity(5);
-        if !spec.exact_slug.is_empty() {
+        if !spec.exact_slug.is_empty() && safe_filename(&spec.exact_slug) {
             candidates.push(base.join(format!("{}.png", spec.exact_slug)));
         }
-        if !spec.hash_hex.is_empty() {
+        if !spec.hash_hex.is_empty() && safe_filename(&spec.hash_hex) {
             let clean_hex = spec
                 .hash_hex
                 .strip_prefix("0x")
@@ -281,10 +305,12 @@ impl PreviewCache {
             candidates.push(base.join(format!("{clean_hex}.png")));
             candidates.push(base.join(format!("0x{clean_hex}.png")));
         }
-        if !spec.category_slug.is_empty() {
+        if fallbacks && !spec.category_slug.is_empty() && safe_filename(&spec.category_slug) {
             candidates.push(base.join(format!("{}.png", spec.category_slug)));
         }
-        candidates.push(base.join("default.png"));
+        if fallbacks {
+            candidates.push(base.join("default.png"));
+        }
 
         let mut chosen: Option<PathBuf> = None;
         for cand in candidates {
@@ -314,11 +340,15 @@ impl PreviewCache {
             *entry_tick = tick;
         } else {
             self.evict_lru_if_full();
-            let decoded = load_png_backdrop(&chosen, PREVIEW_W, PREVIEW_H);
+            let decoded = load_png_backdrop(&chosen, width, height);
             self.entries.insert(chosen.clone(), (tick, decoded));
         }
         self.entries.get(&chosen)?.1.as_deref()
     }
+}
+
+fn safe_filename(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Encodes an RGBA8 image (`w * h * 4` bytes) to a valid compressed `.png` file using `zlib-rs`
@@ -379,6 +409,54 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card_spec(kind: PreviewKind) -> PreviewSpec {
+        PreviewSpec {
+            kind, title: "Example".into(), subtitle: String::new(), badge: String::new(),
+            exact_slug: "example".into(), hash_hex: "0011223344556677".into(),
+            category_slug: "cars".into(),
+        }
+    }
+
+    #[test]
+    fn information_cards_are_exact_portrait_images_and_reload_after_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Cards/vehicles");
+        let spec = card_spec(PreviewKind::Vehicle);
+        let mut cache = PreviewCache::default();
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        // Category/default cards cannot misrepresent an individual vehicle.
+        write_rgba_png(&folder.join("cars.png"), 1, 1, &red).unwrap();
+        write_rgba_png(&folder.join("default.png"), 1, 1, &red).unwrap();
+        assert!(cache.resolve_info_card(tmp.path(), &spec).is_none());
+        write_rgba_png(&folder.join("0x0011223344556677.png"), 1, 1, &blue).unwrap();
+        cache.clear();
+        let pixels = cache.resolve_info_card(tmp.path(), &spec).unwrap();
+        assert_eq!(pixels.len(), INFO_CARD_W * INFO_CARD_H);
+        assert_eq!(pixels[0] & 0xFFFFFF, 0x0000FF);
+        write_rgba_png(&folder.join("example.png"), 1, 1, &red).unwrap();
+        cache.clear();
+        assert_eq!(cache.resolve_info_card(tmp.path(), &spec).unwrap()[0] & 0xFFFFFF, 0xFF0000);
+        assert!(cache.resolve_info_card(tmp.path(), &card_spec(PreviewKind::Ped)).is_none());
+    }
+
+    #[test]
+    fn broken_information_card_keeps_standard_preview_available() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = card_spec(PreviewKind::Weapon);
+        let broken = tmp.path().join("Cards/weapons/example.png");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, b"not a PNG").unwrap();
+        write_rgba_png(&tmp.path().join("Previews/weapons/example.png"), 1, 1, &[0, 255, 0, 255]).unwrap();
+        let mut cache = PreviewCache::default();
+        assert!(cache.resolve_info_card(tmp.path(), &spec).is_none());
+        assert_eq!(cache.resolve(tmp.path(), &spec).unwrap().len(), PREVIEW_W * PREVIEW_H);
+        let mut unsafe_spec = spec;
+        unsafe_spec.exact_slug = "../../outside".into();
+        unsafe_spec.hash_hex.clear();
+        assert!(cache.resolve_info_card(tmp.path(), &unsafe_spec).is_none());
+    }
 
     #[test]
     fn png_encode_decode_and_preview_cache_roundtrip() {

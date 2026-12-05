@@ -76,6 +76,11 @@ Extend and customize Menyoo DX12 without recompiling `dxgi.dll`:
 | Fun Gun | `LMB` | `RT` / `R2` |
 
 ## Tests
+
+Optional portrait vehicle and weapon information cards are supported as local
+PNG packs. See [Information cards](docs/INFO_CARDS.md) for filenames, dimensions,
+cache reload and fallback behavior.
+
 ```powershell
 cargo build --release
 cargo test

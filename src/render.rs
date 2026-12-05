@@ -27,7 +27,7 @@ use super::menu::{
     TextPromptKind,
 };
 use super::postfx::{PostFxParams, apply_cpu_postfx};
-use super::previews::{PREVIEW_H, PREVIEW_W, PreviewCache, PreviewSpec};
+use super::previews::{INFO_CARD_H, INFO_CARD_W, PREVIEW_H, PREVIEW_W, PreviewCache, PreviewSpec};
 
 pub const CANVAS_W: usize = 1920;
 pub const CANVAS_H: usize = 1080;
@@ -4090,6 +4090,19 @@ impl MenyooRenderer {
         header_y: i32,
         menu_w: i32,
     ) {
+        if let Some(px) = self.previews.resolve_info_card(&state.stuff_dir, spec) {
+            let w = INFO_CARD_W as i32;
+            let h = INFO_CARD_H as i32;
+            let x = if menu_x + menu_w + w + 28 < CANVAS_W as i32 {
+                menu_x + menu_w + 18
+            } else {
+                (menu_x - w - 18).max(12)
+            };
+            let y = header_y.clamp(24, CANVAS_H as i32 - h - 24);
+            self.canvas.draw_soft_shadow(x, y, w, h, 12.0, 0, 10, 16.0, 150);
+            self.canvas.blit_argb_rounded(x, y, INFO_CARD_W, INFO_CARD_H, 12.0, px);
+            return;
+        }
         let cfg = &state.cfg;
         let card_w = PREVIEW_W as i32 + 20;
         let card_h = 34 + PREVIEW_H as i32 + 54;
@@ -5915,6 +5928,31 @@ pub fn write_preview_bmp(canvas: &Canvas, path: &std::path::Path) -> std::io::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn portrait_cards_fit_both_sides_and_styles() {
+        use super::*;
+        use crate::previews::{PreviewKind, write_rgba_png};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Cards/vehicles/example.png");
+        write_rgba_png(&path, 1, 1, &[24, 180, 100, 255]).unwrap();
+        let mut state = MenyooState::new();
+        state.stuff_dir = tmp.path().to_path_buf();
+        let spec = PreviewSpec {
+            kind: PreviewKind::Vehicle, title: "Example".into(), subtitle: String::new(),
+            badge: String::new(), exact_slug: "example".into(),
+            hash_hex: String::new(), category_slug: String::new(),
+        };
+        for modern in [false, true] {
+            state.cfg.modern_ui = modern;
+            for menu_x in [40, 1500] {
+                let mut renderer = MenyooRenderer::new();
+                renderer.draw_preview_card(&state, &spec, menu_x, 1000, 320);
+                let x = if menu_x == 40 { 378 } else { 1162 };
+                let y = CANVAS_H - INFO_CARD_H - 24;
+                assert_eq!(renderer.canvas.pixels[(y + 100) * CANVAS_W + x + 100] & 0xFFFFFF, 0x18B464);
+            }
+        }
+    }
     use super::*;
 
     #[test]
