@@ -550,6 +550,7 @@
     "loadout_weapon_add_to_tx": "0x0",
     "inv_submit_batch_tx": "0x0",
     "inv_add_weapon": "0x0",
+    "inv_find_item_by_def": "0x0",
     "inv_add_weapon_ammo": "0x0",
     "inv_add_item_direct_slot": "0x0",
     "get_text_by_hash": "0x0",

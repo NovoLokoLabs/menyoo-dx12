@@ -1176,6 +1176,7 @@ pub struct RvaTable {
     pub fn_loadout_weapon_add_to_tx: u64,
     pub fn_inv_submit_batch_tx: u64,
     pub fn_inv_add_weapon: u64,
+    pub fn_inv_find_item_by_def: u64,
     pub fn_inv_add_weapon_ammo: u64,
     pub fn_inv_add_item_direct_slot: u64,
     pub fn_get_text_by_hash: u64,
@@ -2184,6 +2185,7 @@ impl RvaTable {
             parse_json_hex(&text, "loadout_weapon_add_to_tx").unwrap_or(0);
         t.fn_inv_submit_batch_tx = parse_json_hex(&text, "inv_submit_batch_tx").unwrap_or(0);
         t.fn_inv_add_weapon = parse_json_hex(&text, "inv_add_weapon").unwrap_or(0);
+        t.fn_inv_find_item_by_def = parse_json_hex(&text, "inv_find_item_by_def").unwrap_or(0);
         t.fn_inv_add_weapon_ammo = parse_json_hex(&text, "inv_add_weapon_ammo").unwrap_or(0);
         t.fn_inv_add_item_direct_slot =
             parse_json_hex(&text, "inv_add_item_direct_slot").unwrap_or(0);

@@ -5307,7 +5307,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
     }
 
-    const PER_TICK_MASK: u64 = LOOP_EXPLOSIVE_AMMO
+    const PER_TICK_MASK: u64 = LOOP_SEATBELT | LOOP_EXPLOSIVE_AMMO
         | LOOP_FIRE_AMMO
         | LOOP_EXPLOSIVE_MELEE
         | LOOP_SUPER_JUMP
@@ -5399,6 +5399,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
+        || SEATBELT_RAGDOLL_OWNER.load(Ordering::Relaxed)!=0
         || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
@@ -5716,6 +5717,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
     }
 
+    if (loops & LOOP_SEATBELT)!=0 || SEATBELT_RAGDOLL_OWNER.load(Ordering::Relaxed)!=0 {
+        step_seatbelt_ragdoll(base,&rvas,(loops & LOOP_SEATBELT)!=0,loops);
+    }
     // 6. Periodic (~0.25s) protection, weapon & maintenance loops.
     if need_periodic {
         if (loops & LOOP_PLAYER_GOD) != 0 {
@@ -9346,6 +9350,20 @@ fn set_ped_config_flag(base: u64, rvas: &RvaTable, ped: u64, flag: u32, enable: 
     }
 }
 
+static SEATBELT_RAGDOLL_OWNER: AtomicU64=AtomicU64::new(0);
+fn seatbelt_blocks_ragdoll(on:bool,mounted:bool,no_ragdoll:bool)->bool {no_ragdoll || (on&&mounted)}
+fn step_seatbelt_ragdoll(base:u64,rvas:&RvaTable,on:bool,loops:u64){
+    let Some(ped)=read_local_ped(base,rvas) else{return;};
+    let mounted=read_current_vehicle(base,rvas).is_some();
+    let previous=SEATBELT_RAGDOLL_OWNER.load(Ordering::Relaxed);
+    if on&&mounted {
+        SEATBELT_RAGDOLL_OWNER.store(ped,Ordering::Relaxed);
+        apply_ped_no_ragdoll(base,rvas,true);
+    } else if previous!=0 {
+        SEATBELT_RAGDOLL_OWNER.store(0,Ordering::Relaxed);
+        if previous==ped {apply_ped_no_ragdoll(base,rvas,seatbelt_blocks_ragdoll(on,mounted,(loops & LOOP_NO_RAGDOLL)!=0));}
+    }
+}
 fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool, loops: u64) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -9359,11 +9377,7 @@ fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool, loops: u64) {
     set_ped_config_flag(base, rvas, ped, 37, !on);
     set_ped_config_flag(base, rvas, ped, 90, on);
     set_ped_config_flag(base, rvas, ped, 125, on);
-    if on && read_current_vehicle(base, rvas).is_some() {
-        apply_ped_no_ragdoll(base, rvas, true);
-    } else if !on && (loops & LOOP_NO_RAGDOLL) == 0 {
-        apply_ped_no_ragdoll(base, rvas, false);
-    }
+    step_seatbelt_ragdoll(base,rvas,on,loops);
 }
 
 fn resolve_local_net_player(base: u64, rvas: &RvaTable) -> u64 {
@@ -32327,8 +32341,14 @@ struct CarriedLoadout {
 static LOADOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CARRIED_LOADOUT: Mutex<Option<CarriedLoadout>> = Mutex::new(None);
 static LOADOUT_STATUS: Mutex<String> = Mutex::new(String::new());
-fn set_loadout_status(text: String) {
+pub fn set_loadout_status(text: String) {
     if let Ok(mut s) = LOADOUT_STATUS.lock() {
+        if *s == text { return; }
+        if let Ok(mut log)=std::fs::OpenOptions::new().create(true).append(true)
+            .open(crate::config::resolve_stuff_dir().join("loadout.log")) {
+            use std::io::Write;
+            let _=writeln!(log,"{} {}",mono_now_ms(),text);
+        }
         *s = text;
     }
 }
@@ -32387,6 +32407,16 @@ fn step_carried_loadout(base: u64, rvas: &RvaTable) {
         LOADOUT_ACTIVE.store(false, Ordering::Release);
     }
 }
+fn loadout_query_available(base:u64,rvas:&RvaTable)->bool {
+    rvas.fn_inv_find_item_by_def != 0 && trainer::safe_read::<[u8;16]>((base+rvas.fn_inv_find_item_by_def) as usize)
+        ==Some([0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x81,0xEC,0xD0,0x00,0x00,0x00,0x48,0x89,0xD6])
+}
+fn loadout_owned_weapon(base:u64,rvas:&RvaTable,inv:u64,hash:u32)->Option<u64>{
+    let find:extern "system" fn(u64,*const u32,*mut i32,*mut i32)->u64=unsafe {std::mem::transmute((base+rvas.fn_inv_find_item_by_def) as usize)};
+    let (mut slot,mut mode)=(-1,-1);
+    let item=find(inv+0x190,&hash,&mut slot,&mut mode);
+    (item>0x10000).then_some(item)
+}
 fn advance_carried_loadout(
     base: u64,
     rvas: &RvaTable,
@@ -32405,7 +32435,7 @@ fn advance_carried_loadout(
         return Err("Stopped: character changed.".into());
     }
     if rvas.fn_inv_add_weapon == 0
-        || rvas.fn_inv_remove_item_by_guid == 0
+        || rvas.fn_inv_remove_weapon_item == 0 || !loadout_query_available(base,rvas)
         || rvas.inv_item_def_off == 0
     {
         return Err("Stopped: required inventory functions are unavailable.".into());
@@ -32422,7 +32452,7 @@ fn advance_carried_loadout(
     }
     let now = mono_now_ms();
     if let Some((hash, removing, deadline)) = job.waiting {
-        let present = find_inventory_item_guid(rvas, inv, hash).is_some();
+        let present = loadout_owned_weapon(base,rvas,inv,hash).is_some();
         if present == removing {
             if now >= deadline {
                 return Err(format!(
@@ -32444,11 +32474,12 @@ fn advance_carried_loadout(
     // Clear only old firearms/bulky hand weapons. Keep knives, throwables and equipment.
     if let Some(&hash) = job.plan.clear.get(job.clear_next) {
         job.clear_next += 1;
-        if let Some(guid) = find_inventory_item_guid(rvas, inv, hash) {
-            let remove: extern "system" fn(u64, *mut u32, *const [u64; 2], i64, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize) };
+        if let Some(item) = loadout_owned_weapon(base,rvas,inv,hash) {
+            let remove: extern "system" fn(u64, *mut u32, u64, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_inv_remove_weapon_item) as usize) };
             let mut tx = 0;
-            remove(inv, &mut tx, &guid, 1, rvas.remove_weapon_reason);
+            set_loadout_status(format!("Clearing weapon 0x{hash:08X} from carried slots..."));
+            remove(inv+0x190, &mut tx, item, rvas.remove_weapon_reason);
             if tx == 0 {
                 return Err(format!("Stopped: could not free weapon slot 0x{hash:08X}."));
             }
@@ -32519,7 +32550,7 @@ fn advance_carried_loadout(
     };
     let hash = item.hash;
     job.next += 1;
-    if find_inventory_item_guid(rvas, inv, hash).is_some() {
+    if loadout_owned_weapon(base,rvas,inv,hash).is_some() {
         return Ok(());
     }
     // Same on-person descriptor as our previous trainer: no overflow bypass and no equip churn.
@@ -32554,4 +32585,23 @@ fn advance_carried_loadout(
         job.plan.items.len()
     ));
     Ok(())
+}
+
+#[cfg(test)] mod seatbelt_tests {
+    #[test] fn protection_is_mounted_only_and_respects_manual_no_ragdoll(){
+        assert!(super::seatbelt_blocks_ragdoll(true,true,false));
+        assert!(!super::seatbelt_blocks_ragdoll(true,false,false));
+        assert!(!super::seatbelt_blocks_ragdoll(false,true,false));
+        assert!(super::seatbelt_blocks_ragdoll(false,false,true));
+    }
+}
+
+#[cfg(test)] mod loadout_native_query_tests {
+    #[test] fn inventory_query_rejects_missing_or_changed_native_code(){
+        let mut bytes=[0u8;24];bytes[8..].copy_from_slice(&[0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x81,0xEC,0xD0,0,0,0,0x48,0x89,0xD6]);
+        let mut r=crate::trainer::RvaTable::default();r.fn_inv_find_item_by_def=8;
+        assert!(super::loadout_query_available(bytes.as_ptr() as u64,&r));
+        bytes[8]=0x90;assert!(!super::loadout_query_available(bytes.as_ptr() as u64,&r));
+        r.fn_inv_find_item_by_def=0;assert!(!super::loadout_query_available(bytes.as_ptr() as u64,&r));
+    }
 }

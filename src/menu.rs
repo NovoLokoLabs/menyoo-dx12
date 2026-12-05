@@ -8877,7 +8877,7 @@ impl MenyooState {
                 }
                 items.push(MenuItem::option("Cancel Loadout",Action::CancelCarriedLoadout,"Stops pending grants; already stored weapons stay.",true));
                 let status=hook::weapon_loadout_status();
-                if !status.is_empty(){items.push(MenuItem::tag("Loadout Status",status,"Inventory confirmation from the main game thread.",true));}
+                if !status.is_empty(){items.push(MenuItem::tag("Loadout Status",status.clone(),&status,true));}
                 items.push(MenuItem::option("Refill All Ammo", Action::RefillAllAmmo, "Tops up active clip & carried reserve ammo via secondary ammo inventory!", true));
                 items.push(MenuItem::option("Remove All Weapons", Action::RemoveAllWeapons, "LIVE SwissTable weapon removal clearing carried weapons from CPedInventory!", true));
                 items.push(MenuItem::submenu("NPC Weapons & Combat", SubmenuId::NpcWeaponAssign, "Assign any live weapon directly to Nearest or Nearby World NPCs & disarm safely!", true));
@@ -11888,12 +11888,17 @@ impl MenyooState {
             Action::ApplyCarriedLoadout(preset) => {
                 if self.live_weapons.is_empty(){self.rescan_live_weapons(false,false);}
                 if preset==4 && self.live_attachments.is_empty(){self.rescan_live_attachments(false);}
+                if preset==4 {
+                    let mut text=String::from("name\tslot\thash\tphysical\n");
+                    for a in &self.live_attachments {text.push_str(&format!("{}\t{}\t0x{:08X}\t{}\n",a.name.replace(['\t','\r','\n']," "),a.slot_kind,a.item_hash32,a.is_physical_comp));}
+                    let _=std::fs::write(self.stuff_dir.join("loadout-attachments.tsv"),text);
+                }
                 match crate::loadouts::build_with_attachments(&self.live_weapons,preset,std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos() as u64).unwrap_or(1),&self.live_attachments) {
                     Ok(plan)=>{
                         let message=if hook::start_weapon_loadout(plan){"Preparing loadout. Watch Loadout Status for confirmation."}else{"Wait for the current weapon grant/loadout, or enable the main-thread hook."};
                         self.push_toast("Loadouts","Status",message,Duration::from_secs(5),true);
                     }
-                    Err(message)=>self.push_toast("Loadouts","Unavailable",&message,Duration::from_secs(6),false),
+                    Err(message)=>{hook::set_loadout_status(message.clone());self.push_toast("Loadouts","Unavailable",&message,Duration::from_secs(6),false);},
                 }
             }
             Action::CancelCarriedLoadout=>hook::cancel_weapon_loadout(),
