@@ -29007,6 +29007,7 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
 
 // Independent vocal shortcut: no changes to upstream attack logic.
 fn step_r3_vocalization(base: u64, rvas: &RvaTable, menu_open: bool) {
+    step_short_speech_confirmation(base, rvas);
     static WAS_DOWN: AtomicBool = AtomicBool::new(false);
     let down = pad_btn(0x2000); // R3 / right-stick click
     let fresh = down && !WAS_DOWN.swap(down, Ordering::Relaxed);
@@ -29015,8 +29016,108 @@ fn step_r3_vocalization(base: u64, rvas: &RvaTable, menu_open: bool) {
     if fresh && !menu_open && (animal || is_player_custom_skin_active()) {
         let random = next_wave2_rng();
         let (style, pain) = if animal { (10, (random % 14) as u32) }
-            else { (1 + (random % 9) as u8, 0) };
+            else { (crate::voice_catalog::RANDOM_STYLE, 0) };
         apply_ped_vocalize(base, rvas, style, pain);
+    }
+}
+
+#[derive(Default)]
+struct ShortSpeechState {
+    owner: u64,
+    voice: u32,
+    recent: VecDeque<u32>,
+    pending: Option<(u64, u64, u32, u64)>, // ped, model, context, request time
+    last_request: u64,
+    status: String,
+}
+static SHORT_SPEECH: OnceLock<Mutex<ShortSpeechState>> = OnceLock::new();
+
+pub fn short_speech_status() -> String {
+    SHORT_SPEECH.get().and_then(|state| state.lock().ok())
+        .map(|state| state.status.clone()).filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Prefers <=5s; <=12s when choices are limited. Playback not tested yet.".into())
+}
+
+fn read_ped_ambient_voice(base: u64, rvas: &RvaTable, ped: u64) -> Option<u32> {
+    let rva = rvas.fn_get_ped_ambient_voice_hash;
+    if base == 0 || rva == 0 || ped < 0x10000 { return None; }
+    let expected = crate::voice_catalog::VOICE_GETTER_PREFIX;
+    let mut bytes = vec![0; expected.len()];
+    if !trainer::safe_read_bytes((base + rva) as usize, &mut bytes) || bytes != expected {
+        return None;
+    }
+    // Engine helper resolves explicit voice, character default, then fallback.
+    // No voice override is written and no other character's bank is selected.
+    let get_voice: extern "system" fn(*mut u32, u64) =
+        unsafe { std::mem::transmute((base + rva) as usize) };
+    let mut voice = 0u32;
+    get_voice(&mut voice, ped);
+    (voice != 0).then_some(voice)
+}
+
+fn try_short_character_speech(base: u64, rvas: &RvaTable, ped: u64, style: u8) -> bool {
+    let state = SHORT_SPEECH.get_or_init(|| Mutex::new(ShortSpeechState::default()));
+    let Some(voice) = read_ped_ambient_voice(base, rvas, ped) else {
+        if let Ok(mut state) = state.lock() {
+            state.status = "Existing speech used: voice lookup unavailable; length unverified.".into();
+        }
+        return false;
+    };
+    let pool = crate::voice_catalog::entries(voice);
+    if pool.is_empty() || rvas.fn_audio_is_ambient_speech_playing == 0 {
+        if let Ok(mut state) = state.lock() {
+            state.status = "Existing speech used: no audited voice pool; length unverified.".into();
+        }
+        tracing::info!(voice = format_args!("{voice:08x}"), "short speech: legacy voice fallback");
+        return false;
+    }
+    let now = mono_now_ms();
+    let entry = {
+        let Ok(mut state) = state.lock() else { return true; };
+        if state.owner != ped || state.voice != voice {
+            *state = ShortSpeechState { owner: ped, voice, ..Default::default() };
+        }
+        if state.pending.is_some() || (state.last_request != 0 && now.saturating_sub(state.last_request) < 1500) {
+            return true;
+        }
+        let recent: Vec<u32> = state.recent.iter().copied().collect();
+        let Some(entry) = crate::voice_catalog::choose(pool, style, next_wave2_rng() as u32, &recent) else {
+            state.status = "No duration-verified line for this voice/style. Try R3 random.".into();
+            return true;
+        };
+        state.last_request = now;
+        state.recent.push_back(entry.hash);
+        while state.recent.len() > 4 { state.recent.pop_front(); }
+        entry
+    };
+    let sent = play_ped_ambient_speech_real(base, rvas, ped, entry.hash);
+    if let Ok(mut state) = state.lock() {
+        if sent {
+            state.pending = Some((ped, read_ped_model_hash64(ped).unwrap_or(0), entry.hash, now));
+            state.status = format!("Requested short line (all known takes <= {:.1}s); checking playback.", entry.max_ms as f32 / 1000.0);
+        } else {
+            state.status = "Speech entry point unavailable; no line played.".into();
+        }
+    }
+    tracing::info!(voice = format_args!("{voice:08x}"), context = format_args!("{:08x}", entry.hash), max_ms = entry.max_ms, sent, "short speech request");
+    true
+}
+
+fn step_short_speech_confirmation(base: u64, rvas: &RvaTable) {
+    let Some(state) = SHORT_SPEECH.get() else { return; };
+    let pending = state.lock().ok().and_then(|state| state.pending);
+    let Some((ped, model, context, started)) = pending else { return; };
+    let same_owner = read_local_ped(base, rvas) == Some(ped)
+        && read_ped_model_hash64(ped) == Some(model);
+    let playing = same_owner && is_local_ped_speech_playing(base, rvas);
+    if !same_owner || playing || mono_now_ms().saturating_sub(started) >= 1500 {
+        if let Ok(mut state) = state.lock() {
+            state.pending = None;
+            state.status = if !same_owner { "Speech cancelled: character changed." }
+                else if playing { "Character speech playback detected." }
+                else { "Playback not confirmed; this voice/context may be unavailable." }.into();
+        }
+        tracing::info!(context = format_args!("{context:08x}"), playing, same_owner, "short speech playback check");
     }
 }
 
@@ -29560,6 +29661,12 @@ fn apply_ped_vocalize(base: u64, rvas: &RvaTable, style_idx: u8, pain_type: u32)
             return;
         }
     }
+    if try_short_character_speech(base, rvas, ped, style_idx) { return; }
+    // Preserve existing behavior for voices without an audited catalogue.
+    // R3's all-styles selection falls back to the original nine categories.
+    let style_idx = if style_idx == crate::voice_catalog::RANDOM_STYLE {
+        1 + (next_wave2_rng() % 9) as u8
+    } else { style_idx };
     let speech_hash = match style_idx {
         1 => rvas.speech_hash_greet,
         2 => rvas.speech_hash_greet_friendly,
@@ -32413,9 +32520,30 @@ fn loadout_query_available(base:u64,rvas:&RvaTable)->bool {
 }
 fn loadout_owned_weapon(base:u64,rvas:&RvaTable,inv:u64,hash:u32)->Option<u64>{
     let find:extern "system" fn(u64,*const u32,*mut i32,*mut i32)->u64=unsafe {std::mem::transmute((base+rvas.fn_inv_find_item_by_def) as usize)};
-    let (mut slot,mut mode)=(-1,-1);
+    // Match the game's own FindWeapon helper at 0x01AEEA70: location 1, mode -1.
+    // Location -1 also finds weapons outside carried slots, which remain after removal.
+    let (mut slot,mut mode)=(1,-1);
     let item=find(inv+0x190,&hash,&mut slot,&mut mode);
     (item>0x10000).then_some(item)
+}
+// Same script-native entry point and context ABI used by native-trainer/gameplay.cpp.
+// The lower-level inventory helper does not implement RemoveWeaponFromPed semantics.
+const LOADOUT_REMOVE_NATIVE_RVA: u64 = 78_169_200;
+fn loadout_remove_available(base: u64) -> bool {
+    trainer::safe_read::<[u8; 20]>((base + LOADOUT_REMOVE_NATIVE_RVA) as usize)
+        == Some([0x56,0x48,0x83,0xEC,0x30,0x83,0x79,0x10,0x00,0x48,0x89,0xCE,0x78,0x51,0x48,0x8D,0x0D,0x5B,0x80,0x04])
+}
+fn loadout_remove_weapon(base: u64, rvas: &RvaTable, ped: u64, hash: u32) -> bool {
+    if !loadout_remove_available(base) { return false; }
+    let Some(handle) = get_entity_script_handle(base, rvas, ped) else { return false; };
+    #[repr(C)]
+    struct Context { args: *const u64, result: *mut u64, arg_count: u32, result_count: u32 }
+    let args = [handle.0[0], handle.0[1], u64::from(hash)];
+    let mut result = [0u64; 8];
+    let mut context = Context { args: args.as_ptr(), result: result.as_mut_ptr(), arg_count: 3, result_count: 0 };
+    let remove: extern "system" fn(*mut Context) = unsafe { std::mem::transmute((base + LOADOUT_REMOVE_NATIVE_RVA) as usize) };
+    remove(&mut context);
+    true
 }
 fn advance_carried_loadout(
     base: u64,
@@ -32435,7 +32563,7 @@ fn advance_carried_loadout(
         return Err("Stopped: character changed.".into());
     }
     if rvas.fn_inv_add_weapon == 0
-        || rvas.fn_inv_remove_weapon_item == 0 || !loadout_query_available(base,rvas)
+        || !loadout_remove_available(base) || !loadout_query_available(base,rvas)
         || rvas.inv_item_def_off == 0
     {
         return Err("Stopped: required inventory functions are unavailable.".into());
@@ -32452,12 +32580,14 @@ fn advance_carried_loadout(
     }
     let now = mono_now_ms();
     if let Some((hash, removing, deadline)) = job.waiting {
-        let present = loadout_owned_weapon(base,rvas,inv,hash).is_some();
-        if present == removing {
+        // RemoveWeaponFromPed queues a physical drop; its inventory record can remain.
+        // The previous trainer advanced after dispatch rather than waiting for record deletion.
+        if removing {
+            if now < deadline { return Ok(()); }
+        } else if loadout_owned_weapon(base,rvas,inv,hash).is_none() {
             if now >= deadline {
                 return Err(format!(
-                    "Stopped: inventory did not confirm {} 0x{hash:08X}.",
-                    if removing { "removal of" } else { "storage of" }
+                    "Stopped: inventory did not confirm storage of 0x{hash:08X}."
                 ));
             }
             return Ok(());
@@ -32474,16 +32604,12 @@ fn advance_carried_loadout(
     // Clear only old firearms/bulky hand weapons. Keep knives, throwables and equipment.
     if let Some(&hash) = job.plan.clear.get(job.clear_next) {
         job.clear_next += 1;
-        if let Some(item) = loadout_owned_weapon(base,rvas,inv,hash) {
-            let remove: extern "system" fn(u64, *mut u32, u64, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_inv_remove_weapon_item) as usize) };
-            let mut tx = 0;
+        if loadout_owned_weapon(base,rvas,inv,hash).is_some() {
             set_loadout_status(format!("Clearing weapon 0x{hash:08X} from carried slots..."));
-            remove(inv+0x190, &mut tx, item, rvas.remove_weapon_reason);
-            if tx == 0 {
+            if !loadout_remove_weapon(base, rvas, ped, hash) {
                 return Err(format!("Stopped: could not free weapon slot 0x{hash:08X}."));
             }
-            job.waiting = Some((hash, true, now.saturating_add(2000)));
+            job.waiting = Some((hash, true, now.saturating_add(250)));
         }
         return Ok(());
     }

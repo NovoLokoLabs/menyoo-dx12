@@ -7057,9 +7057,11 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Speak / Bark / Roar Now [R3: Random]",
                     Action::PedVocalizeNow,
-                    "Plays the selected NPC speech line or Animal vocalization/pain roar!",
+                    "Character's own voice: prefers complete lines <=5s; allows <=12s when choices are limited. Animals keep their existing vocalizations.",
                     true,
                 ));
+                let speech_status = hook::short_speech_status();
+                items.push(MenuItem::tag("Short Speech", "5s / up to 12s".into(), &speech_status, true));
                 items.push(MenuItem::sep("---World Scenarios & Emotes (LIVE)---"));
                 items.push(MenuItem::option("Use Nearest World Scenario", Action::PlayerEmoteAction(0), "Native TASK_USE_NEAREST_SCENARIO_TO_POS with enter anim (sit, lean, ATM, prop)!", true));
                 items.push(MenuItem::option("Hands Up / Surrender", Action::PlayerEmoteAction(1), "Native TASK_HANDS_UP (clean NULL facing + surrender pose)!", true));

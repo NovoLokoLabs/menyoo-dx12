@@ -1690,6 +1690,7 @@ pub struct RvaTable {
     pub fn_audio_is_ambient_speech_playing: u64,
     pub fn_audio_set_ped_flag: u64,
     pub fn_audio_set_ambient_voice_hash: u64,
+    pub fn_get_ped_ambient_voice_hash: u64,
     pub fn_audio_set_mood_or_animal_hash: u64,
     pub fn_audio_play_sound_hash_on_ped: u64,
     pub fn_audio_play_speech_at_pos: u64,
@@ -2815,6 +2816,8 @@ impl RvaTable {
         t.fn_audio_set_ped_flag = parse_json_hex(&text, "audio_set_ped_flag").unwrap_or(0);
         t.fn_audio_set_ambient_voice_hash =
             parse_json_hex(&text, "audio_set_ambient_voice_hash").unwrap_or(0);
+        t.fn_get_ped_ambient_voice_hash =
+            parse_json_hex(&text, "get_ped_ambient_voice_hash").unwrap_or(0);
         t.fn_audio_set_mood_or_animal_hash =
             parse_json_hex(&text, "audio_set_mood_or_animal_hash").unwrap_or(0);
         t.fn_audio_play_sound_hash_on_ped =
@@ -3916,6 +3919,7 @@ impl RvaTable {
             self.fn_audio_is_ambient_speech_playing,
             self.fn_audio_set_ped_flag,
             self.fn_audio_set_ambient_voice_hash,
+            self.fn_get_ped_ambient_voice_hash,
             self.fn_audio_set_mood_or_animal_hash,
             self.fn_audio_play_sound_hash_on_ped,
             self.fn_audio_play_speech_at_pos,
@@ -10045,6 +10049,16 @@ pub fn save_part_preset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_ambient_voice_getter_loads_without_changing_legacy_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rvas.json"), "{}").unwrap();
+        assert_eq!(RvaTable::load(dir.path()).fn_get_ped_ambient_voice_hash, 0);
+        std::fs::write(dir.path().join("rvas.json"),
+            r#"{"functions":{"get_ped_ambient_voice_hash":"0x00a296e0"}}"#).unwrap();
+        assert_eq!(RvaTable::load(dir.path()).fn_get_ped_ambient_voice_hash, 0x00a2_96e0);
+    }
 
     #[test]
     fn weapon_categories_and_balanced_loadout() {

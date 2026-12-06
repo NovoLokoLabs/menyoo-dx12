@@ -844,6 +844,7 @@
     "audio_is_ambient_speech_playing": "0x0",
     "audio_set_ped_flag": "0x0",
     "audio_set_ambient_voice_hash": "0x0",
+    "get_ped_ambient_voice_hash": "0x0",
     "audio_set_mood_or_animal_hash": "0x0",
     "audio_play_sound_hash_on_ped": "0x0",
     "audio_play_speech_at_pos": "0x0",

@@ -61,6 +61,16 @@ pub fn suppressor_for(
                 || (group(w) == SNIPER && name.contains("sniper"))
         })
         .map(|a| a.item_hash32)
+        .or_else(|| {
+            // This build exposes one real component simply named "Suppressor".
+            // Permit an unambiguous generic component; the mount result is still verified in-game.
+            let mut generic = attachments.iter().filter(|a| {
+                a.is_physical_comp && a.item_hash32 != 0
+                    && matches!(compact(&a.name).as_str(), "suppressor" | "silencer")
+            });
+            let first = generic.next()?;
+            generic.next().is_none().then_some(first.item_hash32)
+        })
 }
 pub fn group(w: &WeaponCatalogEntry) -> u32 {
     if [
@@ -332,6 +342,14 @@ mod tests {
             is_physical_comp: true,
         };
         assert!(suppressor_for(&c[0], &[brake]).is_none());
+    }
+    #[test]
+    fn generic_suppressor_is_usable_only_when_unambiguous() {
+        let part = WeaponAttachmentEntry { name: "Suppressor".into(), slot_kind: "Suppressor / Muzzle".into(), item_hash32: 0x00C691A4, cat_hash32: 0, is_physical_comp: true };
+        let plan = build_with_attachments(&catalog(), 4, 2, &[part.clone()]).unwrap();
+        assert_eq!(plan.items.iter().filter(|i| i.suppressor == Some(part.item_hash32)).count(), 2);
+        let mut other = part.clone(); other.item_hash32 += 1;
+        assert!(build_with_attachments(&catalog(), 4, 2, &[part, other]).is_err());
     }
     #[test]
     fn grant_request_matches_previous_trainer_without_carry_bypass() {
