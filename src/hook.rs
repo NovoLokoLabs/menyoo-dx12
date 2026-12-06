@@ -39905,7 +39905,15 @@ fn advance_carried_loadout(
         .ok_or("Stopped: inventory destination ID function is unavailable.")?;
     let get_id: extern "system" fn(u64) -> u32 = unsafe { std::mem::transmute(address as usize) };
     let destination = get_id(query);
-    let desc = crate::loadouts::give_request(hash, destination, item.ammo);
+    let mut desc = crate::loadouts::give_request(hash, destination, item.ammo);
+    // The native trainer's old reason is not necessarily the current build's reason.
+    let reason = if rvas.weapon_add_reason != 0 { rvas.weapon_add_reason }
+        else if rvas.give_loadout_reason != 0 { rvas.give_loadout_reason }
+        else { rvas.add_item_reason };
+    if reason != 0 { desc.raw[0x70..0x74].copy_from_slice(&reason.to_le_bytes()); }
+    if rvas.default_slot_hash != 0 {
+        desc.raw[0x78..0x7c].copy_from_slice(&rvas.default_slot_hash.to_le_bytes());
+    }
     let callback = trainer::InvZeroCallback::default();
     let mut tx = 0;
     let add: extern "system" fn(
@@ -39916,6 +39924,26 @@ fn advance_carried_loadout(
     ) = unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon) as usize) };
     add(inv + 0x190, &mut tx, &desc, &callback);
     if tx == 0 {
+        // Retry the native explicit weapon-info field without ammo in the same carried
+        // inventory. Never bypass carry limits or silently send a loadout to overflow.
+        desc.raw[0x64..0x68].fill(0);
+        desc.raw[0x60..0x64].copy_from_slice(&hash.to_le_bytes());
+        desc.raw[0x74..0x78].fill(0);
+        add(inv + 0x190, &mut tx, &desc, &callback);
+        if tx != 0 && item.ammo != 0 && rvas.fn_inv_add_weapon_ammo != 0 {
+            let ammo: extern "system" fn(u64, *mut u32, u32, i64, u32) = unsafe {
+                std::mem::transmute((base + rvas.fn_inv_add_weapon_ammo) as usize)
+            };
+            let mut ammo_tx = 0;
+            ammo(inv + 0x190, &mut ammo_tx, hash, i64::from(item.ammo), reason);
+        }
+    }
+    if tx == 0 {
+        if let Some(alternate) = crate::loadouts::retry_item(&mut job.plan, job.next - 1) {
+            job.next -= 1;
+            set_loadout_status(format!("Weapon 0x{hash:08X} refused; trying same-class 0x{alternate:08X}."));
+            return Ok(());
+        }
         return Err(format!("Stopped: weapon 0x{hash:08X} was refused."));
     }
     job.waiting = Some((hash, false, now.saturating_add(2000)));

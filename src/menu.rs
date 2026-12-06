@@ -3355,6 +3355,7 @@ impl MenyooState {
                     let n = items.len();
                     let named = items.iter().any(|v| v.has_display_name);
                     self.live_vehicles = items;
+                    self.write_spawn_catalogue_audit();
                     self.live_vehicles_scanned = n > 0;
                     self.live_vehicles_named = named;
                     self.sync_builtin_vehicle_names();
@@ -3409,6 +3410,7 @@ impl MenyooState {
                     let n = items.len();
                     let named = items.iter().any(|w| w.has_display_name);
                     self.live_weapons = items;
+                    self.write_spawn_catalogue_audit();
                     self.live_weapons_scanned = n > 0;
                     self.live_weapons_named = named;
                     self.rebuild_wep_filter();
@@ -3988,6 +3990,20 @@ impl MenyooState {
         }
     }
 
+    /// Diagnostic exports contain discovered definitions, not a promise that a grant succeeds.
+    fn write_spawn_catalogue_audit(&self) {
+        let clean = |s: &str| s.replace(['\t','\r','\n'], " ");
+        if !self.live_vehicles.is_empty() {
+            let mut text=String::from("name\tmodel\thash64\tcategory\n");
+            for v in &self.live_vehicles { text.push_str(&format!("{}\t{}\t0x{:016X}\t{}\n",clean(&v.name),clean(&v.model_name),v.hash64,clean(&v.category))); }
+            let _=std::fs::write(self.stuff_dir.join("vehicle-catalogue-audit.tsv"),text);
+        }
+        if !self.live_weapons.is_empty() {
+            let mut text=String::from("name\tmodel\thash32\tgroup\tcategory\tdirect_catalog\tin_inventory_db\tfree_award\tfield_tool\n");
+            for w in &self.live_weapons { text.push_str(&format!("{}\t{}\t0x{:08X}\t0x{:08X}\t{}\t{}\t{}\t{}\t{}\n",clean(&w.name),clean(&w.model_name),w.hash32,w.weapon_group,clean(&w.category),w.cat_direct_ok,w.in_inv_db,w.free_award,crate::loadouts::field_tool(w))); }
+            let _=std::fs::write(self.stuff_dir.join("weapon-catalogue-audit.tsv"),text);
+        }
+    }
     fn rescan_live_weapons(&mut self, silent: bool, give_all_after: bool) {
         let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
         if base == 0 {
@@ -10352,7 +10368,7 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Arsenal (Physical Inventory Slots)---"));
                 for (preset,label) in crate::loadouts::LABELS.iter().enumerate() {
                     items.push(MenuItem::option(label, Action::ApplyCarriedLoadout(preset as u8),
-                        "Replaces carried firearms with two handguns and two long guns, plus a knife and throwables. Existing tools stay. Weapons are stored one at a time; choose them from the wheel.",true));
+                        "Applies the selected carried-slot plan, including discovered field tools. Equipment-only keeps all weapons. Grants require inventory confirmation; choose stored items from the wheel.",true));
                 }
                 items.push(MenuItem::option("Cancel Loadout",Action::CancelCarriedLoadout,"Stops pending grants; already stored weapons stay.",true));
                 let status=hook::weapon_loadout_status();

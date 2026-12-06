@@ -1,11 +1,16 @@
 //! Carried-slot presets ported from our previous trainer.
 use crate::trainer::{WeaponAttachmentEntry, WeaponCatalogEntry};
-pub const LABELS: [&str; 5] = [
+pub const LABELS: [&str; 10] = [
     "Sniper + rifle + two handguns",
     "Rifle + shotgun + two handguns",
     "Shotgun + launcher + two handguns",
     "Random firearm mix",
     "Silenced sniper + silenced pistol",
+    "Close quarters: SMG + shotgun",
+    "Support: rifle + machine gun",
+    "Scout: sniper + SMG",
+    "Sidearms + field equipment",
+    "Field equipment only (keep weapons)",
 ];
 pub const PISTOL: u32 = 0x18D5FA97;
 pub const SMG: u32 = 0xC6E9A5C5;
@@ -21,11 +26,27 @@ pub struct Item {
     pub hash: u32,
     pub ammo: u32,
     pub suppressor: Option<u32>,
+    pub alternatives: Vec<u32>,
 }
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub items: Vec<Item>,
     pub clear: Vec<u32>,
+}
+pub fn retry_item(plan: &mut Plan, index: usize) -> Option<u32> {
+    let used: Vec<_> = plan.items.iter().enumerate().filter(|(i,_)| *i!=index).map(|(_,i)| i.hash).collect();
+    let item=plan.items.get_mut(index)?;
+    while !item.alternatives.is_empty() {
+        let hash=item.alternatives.remove(0);
+        if !used.contains(&hash) { item.hash=hash; return Some(hash); }
+    }
+    None
+}
+/// Tools use their discovered item definitions, never a guessed weapon hash.
+pub fn field_tool(w: &WeaponCatalogEntry) -> bool {
+    let name = format!("{} {}", w.name, w.model_name).to_ascii_lowercase();
+    ["binocular", "flashlight", "torch", "fishing rod", "fishingrod", "fishing_rod"]
+        .iter().any(|part| name.contains(part))
 }
 pub fn knife(w: &WeaponCatalogEntry) -> bool {
     let n = w.name.to_lowercase();
@@ -73,6 +94,7 @@ pub fn suppressor_for(
         })
 }
 pub fn group(w: &WeaponCatalogEntry) -> u32 {
+    if field_tool(w) { return 0; }
     if [
         PISTOL, SMG, RIFLE, SHOTGUN, SNIPER, LMG, LAUNCHER, THROW, MELEE,
     ]
@@ -136,6 +158,7 @@ fn pick(
     let w = candidates[next(seed) % candidates.len()];
     items.push(Item {
         hash: w.hash32,
+        alternatives: Vec::new(),
         ammo: if g == LAUNCHER { 10 } else { 200 },
         suppressor: if silent {
             suppressor_for(w, attachments)
@@ -155,6 +178,15 @@ pub fn build_with_attachments(
         return Err("Unknown loadout.".into());
     }
     let mut items = Vec::new();
+    if preset == 9 {
+        for w in weapons.iter().filter(|w| w.hash32 != 0 && field_tool(w)) {
+            if !items.iter().any(|i: &Item| i.hash == w.hash32) {
+                items.push(Item { hash: w.hash32, ammo: 0, suppressor: None, alternatives: Vec::new() });
+            }
+        }
+        return if items.is_empty() { Err("No field equipment discovered. Rescan the weapon catalogue.".into()) }
+            else { Ok(Plan { items, clear: Vec::new() }) };
+    }
     let silent = preset == 4;
     if !pick(weapons, &mut items, PISTOL, silent, attachments, &mut seed) {
         return Err(if silent {
@@ -171,6 +203,10 @@ pub fn build_with_attachments(
         0 | 4 => [SNIPER, RIFLE],
         1 => [RIFLE, SHOTGUN],
         2 => [SHOTGUN, LAUNCHER],
+        5 => [SMG, SHOTGUN],
+        6 => [RIFLE, LMG],
+        7 => [SNIPER, SMG],
+        8 => [0, 0],
         _ => {
             let all = [SMG, RIFLE, SHOTGUN, SNIPER, LMG, LAUNCHER];
             let mut available: Vec<_> = all
@@ -185,6 +221,7 @@ pub fn build_with_attachments(
         }
     };
     for g in groups {
+        if g == 0 { continue; }
         if !pick(
             weapons,
             &mut items,
@@ -208,6 +245,7 @@ pub fn build_with_attachments(
     if let Some(w) = knives.get(next(&mut seed) % knives.len().max(1)) {
         items.push(Item {
             hash: w.hash32,
+            alternatives: Vec::new(),
             ammo: 0,
             suppressor: None,
         });
@@ -219,10 +257,25 @@ pub fn build_with_attachments(
         if !items.iter().any(|i| i.hash == w.hash32) {
             items.push(Item {
                 hash: w.hash32,
+                alternatives: Vec::new(),
                 ammo: 25,
                 suppressor: None,
             });
         }
+    }
+    for w in weapons.iter().filter(|w| w.hash32 != 0 && field_tool(w)) {
+        if !items.iter().any(|i| i.hash == w.hash32) {
+            items.push(Item { hash: w.hash32, ammo: 0, suppressor: None, alternatives: Vec::new() });
+        }
+    }
+    let selected: Vec<_> = items.iter().map(|i| i.hash).collect();
+    for item in &mut items {
+        if item.suppressor.is_some() { continue; }
+        let Some(original) = weapons.iter().find(|w| w.hash32 == item.hash) else { continue };
+        let class = group(original);
+        if ![PISTOL,SMG,RIFLE,SHOTGUN,SNIPER,LMG,LAUNCHER].contains(&class) { continue; }
+        item.alternatives = weapons.iter().filter(|w| w.hash32 != 0 && group(w)==class && !selected.contains(&w.hash32))
+            .map(|w| w.hash32).take(8).collect();
     }
     let clear = weapons
         .iter()
@@ -369,5 +422,46 @@ mod tests {
     #[test]
     fn incomplete_plan_does_not_clear_existing_weapons() {
         assert!(build(&[weapon(1, PISTOL, "Pistol")], 0, 3).is_err());
+    }
+    #[test]
+    fn equipment_plan_keeps_firearms_and_deduplicates_tools() {
+        let mut c = catalog();
+        c.extend([weapon(20, RIFLE, "Binoculars"), weapon(21, MELEE, "Torch"),
+            weapon(22, RIFLE, "Fishing Rod"), weapon(20, RIFLE, "Binoculars")]);
+        let plan = build(&c, 9, 1).unwrap();
+        assert_eq!(plan.items.iter().map(|i| i.hash).collect::<Vec<_>>(), vec![20,21,22]);
+        assert!(plan.clear.is_empty());
+        assert!(plan.items.iter().all(|i| i.ammo == 0));
+        let combat = build(&c, 0, 1).unwrap();
+        assert!(!combat.clear.iter().any(|h| [20,21,22].contains(h)));
+        assert_eq!(combat.items.iter().filter(|i| [20,21,22].contains(&i.hash)).count(),3);
+        assert!(build(&catalog(),9,1).is_err());
+    }
+    #[test]
+    fn expanded_presets_obey_long_gun_limits() {
+        let mut c = catalog();
+        c.extend([weapon(30,SMG,"SMG"),weapon(31,LMG,"Machine Gun")]);
+        for preset in 5..=8 {
+            let plan=build(&c,preset,1).unwrap();
+            assert_eq!(plan.items.iter().filter(|i| c.iter().any(|w| w.hash32==i.hash && group(w)==PISTOL)).count(),2);
+            let longs=plan.items.iter().filter(|i| c.iter().any(|w| w.hash32==i.hash && [SMG,RIFLE,SHOTGUN,SNIPER,LMG,LAUNCHER].contains(&group(w)))).count();
+            assert_eq!(longs,if preset==8 {0}else{2});
+        }
+    }
+    #[test]
+    fn refused_weapon_retries_are_bounded_distinct_and_same_class() {
+        let mut c=catalog();c.extend([weapon(40,PISTOL,"Third pistol"),weapon(41,PISTOL,"Fourth pistol")]);
+        let mut plan=build(&c,0,1).unwrap();
+        let index=plan.items.iter().position(|i| c.iter().any(|w| w.hash32==i.hash && group(w)==PISTOL)).unwrap();
+        let alternatives=plan.items[index].alternatives.len();
+        assert!(alternatives>0);
+        for _ in 0..alternatives {
+            if let Some(hash)=retry_item(&mut plan,index) {
+                assert_eq!(group(c.iter().find(|w|w.hash32==hash).unwrap()),PISTOL);
+                assert_eq!(plan.items.iter().filter(|i|i.hash==hash).count(),1);
+            }
+        }
+        assert_eq!(retry_item(&mut plan,index),None);
+        assert_eq!(retry_item(&mut plan,usize::MAX),None);
     }
 }
