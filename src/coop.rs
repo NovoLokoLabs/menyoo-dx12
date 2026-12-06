@@ -8,13 +8,24 @@
 //!   `[::1]` IPv6 loopback test peer so single-PC verification exercises real UDP IPv6 packets end-to-end.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Compact binary wire magic (`MYCP`).
 pub const COOP_MAGIC: [u8; 4] = *b"MYCP";
+/// Compact LAN discovery beacon magic (`MYCB`).
+pub const LAN_BEACON_MAGIC: [u8; 4] = *b"MYCB";
+/// Exact LAN discovery beacon size (`48` bytes).
+pub const LAN_BEACON_SIZE: usize = 48;
+/// Dedicated UDP broadcast port for 1-click same-Wi-Fi LAN discovery.
+pub const LAN_BEACON_PORT: u16 = 27016;
+/// Hard per-tick non-blocking UDP drain cap (`<= 8` packets/tick -> `< 0.05 ms` CPU!).
+pub const MAX_UDP_DRAIN_PER_TICK: usize = 8;
+/// Minimum interval between 3D nametag overlay redraws (`100 ms` = `<= 10 Hz`!).
+const NAMETAG_REDRAW_INTERVAL_MS: u64 = 100;
 /// Protocol revision `1`.
 pub const COOP_PROTO_VER: u8 = 1;
 /// Exact wire packet byte size (`96` bytes).
@@ -231,13 +242,28 @@ pub struct CoopNametag {
     pub in_vehicle: bool,
 }
 
-/// Lock-free / snapshot status shown in `Online (P2P Co-Op)` submenu.
+/// Discovered same-Wi-Fi / LAN P2P Co-Op host returned by `poll_lan_hosts()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanHostInfo {
+    pub peer_id: u32,
+    pub host_name: String,
+    pub addr: String,
+    pub ipv6_addr: String,
+    pub port: u16,
+    pub peer_count: u8,
+}
+
+/// Lock-free / snapshot status shown in `Online (P2P Co-Op) [EXPERIMENTAL]` submenu.
 #[derive(Clone, Debug, Default)]
 pub struct CoopStatus {
     pub mode: u8,
     pub bind_display: String,
+    pub lan_ipv4_display: String,
+    pub ipv6_display: String,
     pub remote_addr: String,
+    pub remote_port: u16,
     pub peer_count: usize,
+    pub rtt_ms: Option<u32>,
     pub tx_packets: u64,
     pub rx_packets: u64,
     pub loopback_active: bool,
@@ -300,13 +326,22 @@ struct CoopRuntime {
     local_peer_id: u32,
     player_name: String,
     socket: Option<UdpSocket>,
+    /// Paired IPv4 LAN socket on the same port when `socket` is IPv6 (Windows `IPV6_V6ONLY` safe!).
+    ipv4_socket: Option<UdpSocket>,
+    /// Ephemeral non-blocking broadcast socket for 48-byte LAN beacons every 2s while hosting.
+    beacon_tx_socket: Option<UdpSocket>,
     bind_port: u16,
     bind_display: String,
+    lan_ipv4_display: String,
+    ipv6_display: String,
     host_addr: Option<SocketAddr>,
     remote_display: String,
     peers: Vec<RemotePeer>,
     seq: u16,
     last_tx: Option<Instant>,
+    last_tx_probe: Option<Instant>,
+    last_rtt_ms: Option<u32>,
+    last_beacon_tx: Option<Instant>,
     last_step: Option<Instant>,
     last_world_sync_hour_min: (u8, u8),
     last_world_sync_weather: i32,
@@ -320,13 +355,20 @@ impl CoopRuntime {
             local_peer_id: 0,
             player_name: String::new(),
             socket: None,
+            ipv4_socket: None,
+            beacon_tx_socket: None,
             bind_port: DEFAULT_COOP_PORT,
             bind_display: String::new(),
+            lan_ipv4_display: String::new(),
+            ipv6_display: String::new(),
             host_addr: None,
             remote_display: String::new(),
             peers: Vec::new(),
             seq: 0,
             last_tx: None,
+            last_tx_probe: None,
+            last_rtt_ms: None,
+            last_beacon_tx: None,
             last_step: None,
             last_world_sync_hour_min: (255, 255),
             last_world_sync_weather: -999,
@@ -335,9 +377,33 @@ impl CoopRuntime {
     }
 }
 
+struct DiscoveredLanEntry {
+    info: LanHostInfo,
+    last_seen: Instant,
+}
+
+struct LanDiscoveryState {
+    rx_socket: Option<UdpSocket>,
+    hosts: Vec<DiscoveredLanEntry>,
+}
+
+impl LanDiscoveryState {
+    const fn new() -> Self {
+        Self {
+            rx_socket: None,
+            hosts: Vec::new(),
+        }
+    }
+}
+
 static COOP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static COOP_MODE: AtomicU8 = AtomicU8::new(COOP_MODE_OFF);
+static COOP_PEER_COUNT: AtomicUsize = AtomicUsize::new(0);
 static COOP_SHOW_NAMETAGS: AtomicBool = AtomicBool::new(true);
+static COOP_NAMETAGS_DIRTY: AtomicBool = AtomicBool::new(false);
+static COOP_NAMETAG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static COOP_NAMETAG_LAST_HASH: AtomicU64 = AtomicU64::new(0);
+static COOP_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static COOP_SYNC_WORLD: AtomicBool = AtomicBool::new(true);
 static COOP_EMPTY_WORLD: AtomicBool = AtomicBool::new(false);
 static COOP_LOOPBACK_ON: AtomicBool = AtomicBool::new(false);
@@ -345,6 +411,7 @@ static COOP_TX_PACKETS: AtomicU64 = AtomicU64::new(0);
 static COOP_RX_PACKETS: AtomicU64 = AtomicU64::new(0);
 
 static COOP_RUNTIME: Mutex<CoopRuntime> = Mutex::new(CoopRuntime::new());
+static LAN_DISCOVERY: Mutex<LanDiscoveryState> = Mutex::new(LanDiscoveryState::new());
 static COOP_CAM_CACHE: Mutex<CachedCamera> = Mutex::new(CachedCamera {
     valid: false,
     pos: [0.0; 3],
@@ -354,20 +421,56 @@ static COOP_CAM_CACHE: Mutex<CachedCamera> = Mutex::new(CachedCamera {
     vfov_deg: 60.0,
 });
 
+#[inline]
+fn coop_now_ms() -> u64 {
+    COOP_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 /// Fast `0.00 ms` atomic check — true ONLY when hosting or joined to a Co-Op lobby.
 #[inline]
 pub fn is_active() -> bool {
     COOP_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Fast `0.00 ms` atomic check for `render.rs` before projecting 3D nametags.
+/// Fast `0.00 ms` atomic check for `render.rs` & `lib.rs`: returns `false` whenever Co-Op is OFF,
+/// nametags are toggled OFF, OR zero remote peers are connected (eliminates solo-host 30 Hz 4K re-uploads!).
 #[inline]
 pub fn should_draw_nametags() -> bool {
-    COOP_ACTIVE.load(Ordering::Relaxed) && COOP_SHOW_NAMETAGS.load(Ordering::Relaxed)
+    COOP_ACTIVE.load(Ordering::Relaxed)
+        && COOP_SHOW_NAMETAGS.load(Ordering::Relaxed)
+        && COOP_PEER_COUNT.load(Ordering::Relaxed) > 0
+}
+
+/// Rate-limited (`<= 10 Hz`) delta gate for `lib.rs`: returns `true` ONLY when active peers'
+/// nametags actually moved (`> 2 px` / peer list changed) and at least `100 ms` elapsed since
+/// the previous nametag upload, avoiding 30 Hz full-screen 4K software rasterization!
+#[inline]
+pub fn nametags_need_redraw() -> bool {
+    if !should_draw_nametags() {
+        return false;
+    }
+    let now_ms = coop_now_ms();
+    let last_ms = COOP_NAMETAG_LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last_ms) < NAMETAG_REDRAW_INTERVAL_MS {
+        return false;
+    }
+    if COOP_NAMETAGS_DIRTY.swap(false, Ordering::AcqRel) {
+        COOP_NAMETAG_LAST_MS.store(now_ms, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn set_show_nametags(on: bool) {
     COOP_SHOW_NAMETAGS.store(on, Ordering::Relaxed);
+    if on {
+        COOP_NAMETAGS_DIRTY.store(true, Ordering::Release);
+        COOP_NAMETAG_LAST_MS.store(0, Ordering::Relaxed);
+    }
 }
 
 pub fn set_sync_world(on: bool) {
@@ -383,8 +486,14 @@ pub fn status() -> CoopStatus {
     CoopStatus {
         mode: rt.mode,
         bind_display: rt.bind_display.clone(),
+        lan_ipv4_display: rt.lan_ipv4_display.clone(),
+        ipv6_display: rt.ipv6_display.clone(),
         remote_addr: rt.remote_display.clone(),
+        remote_port: rt
+            .host_addr
+            .map_or(rt.bind_port, |a| a.port()),
         peer_count: rt.peers.len(),
+        rtt_ms: rt.last_rtt_ms,
         tx_packets: COOP_TX_PACKETS.load(Ordering::Relaxed),
         rx_packets: COOP_RX_PACKETS.load(Ordering::Relaxed),
         loopback_active: COOP_LOOPBACK_ON.load(Ordering::Relaxed),
@@ -392,6 +501,320 @@ pub fn status() -> CoopStatus {
         sync_world: COOP_SYNC_WORLD.load(Ordering::Relaxed),
         empty_world: COOP_EMPTY_WORLD.load(Ordering::Relaxed),
     }
+}
+
+/// Detects local LAN IPv4 address via OS UDP routing lookup (zero packets transmitted).
+pub fn detect_local_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))).ok()?;
+    sock.connect(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(1, 1, 1, 1),
+        80,
+    )))
+    .ok()?;
+    if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
+        let ip = *local.ip();
+        if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// Normalizes user-typed or pasted join addresses seamlessly:
+/// - `192.168.1.10` -> `192.168.1.10:<default_port>`
+/// - `192.168.1.10:27015` -> `192.168.1.10:27015`
+/// - `2001:db8::1` -> `[2001:db8::1]:<default_port>`
+/// - `[2001:db8::1]` -> `[2001:db8::1]:<default_port>`
+/// - `[2001:db8::1]:27015` -> `[2001:db8::1]:27015`
+pub fn normalize_join_addr(raw: &str, default_port: u16) -> Result<String, String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if trimmed.is_empty() {
+        return Err("Empty host address".to_owned());
+    }
+    let port = if default_port == 0 {
+        DEFAULT_COOP_PORT
+    } else {
+        default_port
+    };
+    if trimmed.starts_with('[') {
+        if let Some(close) = trimmed.find(']') {
+            let after = &trimmed[close + 1..];
+            if after.is_empty() {
+                return Ok(format!("{trimmed}:{port}"));
+            }
+            if after.starts_with(':') && after.len() > 1 {
+                return Ok(trimmed.to_owned());
+            }
+            return Err(format!("Malformed bracketed IPv6 address '{trimmed}'"));
+        }
+        return Err(format!("Missing closing ']' in '{trimmed}'"));
+    }
+    let colons = trimmed.matches(':').count();
+    if colons == 0 {
+        Ok(format!("{trimmed}:{port}"))
+    } else if colons == 1 {
+        if trimmed.ends_with(':') {
+            Ok(format!("{trimmed}{port}"))
+        } else {
+            Ok(trimmed.to_owned())
+        }
+    } else {
+        // Bare IPv6 address without brackets/port -> wrap with default port!
+        Ok(format!("[{trimmed}]:{port}"))
+    }
+}
+
+/// Encodes a compact 48-byte `MYCB` UDP LAN discovery beacon.
+pub fn encode_lan_beacon(
+    peer_id: u32,
+    port: u16,
+    peer_count: u8,
+    host_name: &str,
+    ipv6: Option<Ipv6Addr>,
+) -> [u8; LAN_BEACON_SIZE] {
+    let mut buf = [0u8; LAN_BEACON_SIZE];
+    buf[0..4].copy_from_slice(&LAN_BEACON_MAGIC);
+    buf[4] = COOP_PROTO_VER;
+    buf[5] = peer_count;
+    buf[6..8].copy_from_slice(&port.to_le_bytes());
+    buf[8..12].copy_from_slice(&peer_id.to_le_bytes());
+    let nb = host_name.as_bytes();
+    let nlen = nb.len().min(16);
+    buf[12..12 + nlen].copy_from_slice(&nb[..nlen]);
+    if let Some(v6) = ipv6 {
+        buf[28..44].copy_from_slice(&v6.octets());
+        buf[44] = 1; // has_ipv6 flag
+    }
+    buf
+}
+
+/// Decodes a 48-byte `MYCB` UDP LAN discovery beacon received from `src_ip`.
+pub fn decode_lan_beacon(buf: &[u8], src_ip: IpAddr) -> Option<LanHostInfo> {
+    if buf.len() < LAN_BEACON_SIZE || buf[0..4] != LAN_BEACON_MAGIC || buf[4] != COOP_PROTO_VER {
+        return None;
+    }
+    let peer_count = buf[5];
+    let port = u16::from_le_bytes([buf[6], buf[7]]);
+    if port == 0 {
+        return None;
+    }
+    let peer_id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    if peer_id == 0 {
+        return None;
+    }
+    let name_end = buf[12..28].iter().position(|&b| b == 0).unwrap_or(16);
+    let raw_name = String::from_utf8_lossy(&buf[12..12 + name_end])
+        .trim()
+        .to_owned();
+    let host_name = if raw_name.is_empty() {
+        "LAN Host".to_owned()
+    } else {
+        raw_name
+    };
+    let addr = match src_ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    let ipv6_addr = if buf[44] != 0 {
+        let mut oct = [0u8; 16];
+        oct.copy_from_slice(&buf[28..44]);
+        let v6 = Ipv6Addr::from(oct);
+        if !v6.is_unspecified() && !v6.is_loopback() {
+            format!("[{v6}]:{port}")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    Some(LanHostInfo {
+        peer_id,
+        host_name,
+        addr,
+        ipv6_addr,
+        port,
+        peer_count,
+    })
+}
+
+/// Non-blocking poll for nearby same-Wi-Fi LAN hosts advertising on `UDP 27016`.
+/// Lazily opens the listener ONLY when called (inside `CoopOnline` submenu) and caps drains at 8 pkts!
+pub fn poll_lan_hosts() -> Vec<LanHostInfo> {
+    let local_id = COOP_RUNTIME
+        .try_lock()
+        .map_or(0, |rt| if rt.mode == COOP_MODE_HOST { rt.local_peer_id } else { 0 });
+    let Ok(mut disc) = LAN_DISCOVERY.try_lock() else {
+        return Vec::new();
+    };
+    if disc.rx_socket.is_none()
+        && let Ok(sock) = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            LAN_BEACON_PORT,
+        )))
+    {
+        let _ = sock.set_nonblocking(true);
+        let _ = sock.set_broadcast(true);
+        disc.rx_socket = Some(sock);
+    }
+    let now = Instant::now();
+    let mut incoming: Vec<LanHostInfo> = Vec::new();
+    if let Some(ref sock) = disc.rx_socket {
+        let mut buf = [0u8; 96];
+        for _ in 0..MAX_UDP_DRAIN_PER_TICK {
+            match sock.recv_from(&mut buf) {
+                Ok((n, src)) if n >= LAN_BEACON_SIZE => {
+                    if let Some(info) = decode_lan_beacon(&buf[..n], src.ip())
+                        && info.peer_id != local_id
+                    {
+                        incoming.push(info);
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    for info in incoming {
+        if let Some(existing) = disc.hosts.iter_mut().find(|e| e.info.peer_id == info.peer_id) {
+            existing.info = info;
+            existing.last_seen = now;
+        } else if disc.hosts.len() < 8 {
+            disc.hosts.push(DiscoveredLanEntry {
+                info,
+                last_seen: now,
+            });
+        }
+    }
+    disc.hosts
+        .retain(|e| now.duration_since(e.last_seen) <= Duration::from_secs(8));
+    disc.hosts.iter().map(|e| e.info.clone()).collect()
+}
+
+/// Closes the lazy LAN discovery listener socket cleanly when leaving `CoopOnline` or shutting down.
+pub fn stop_lan_discovery() {
+    if let Ok(mut disc) = LAN_DISCOVERY.try_lock() {
+        disc.rx_socket = None;
+        disc.hosts.clear();
+    }
+}
+
+/// Copies UTF-8 text into the Windows clipboard as `CF_UNICODETEXT` (`0` dependencies, fail-safe).
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        type HModule = *mut c_void;
+        type HWnd = *mut c_void;
+        type HGlobal = *mut c_void;
+        type OpenClipboardFn = unsafe extern "system" fn(HWnd) -> i32;
+        type EmptyClipboardFn = unsafe extern "system" fn() -> i32;
+        type SetClipboardDataFn = unsafe extern "system" fn(u32, HGlobal) -> *mut c_void;
+        type CloseClipboardFn = unsafe extern "system" fn() -> i32;
+        type GlobalAllocFn = unsafe extern "system" fn(u32, usize) -> HGlobal;
+        type GlobalLockFn = unsafe extern "system" fn(HGlobal) -> *mut c_void;
+        type GlobalUnlockFn = unsafe extern "system" fn(HGlobal) -> i32;
+        type GlobalFreeFn = unsafe extern "system" fn(HGlobal) -> HGlobal;
+
+        unsafe extern "system" {
+            fn LoadLibraryA(lp_lib_file_name: *const u8) -> HModule;
+            fn GetProcAddress(h_module: HModule, lp_proc_name: *const u8) -> *const c_void;
+        }
+
+        const CF_UNICODETEXT: u32 = 13;
+        const GMEM_MOVEABLE: u32 = 0x0002;
+
+        unsafe {
+            let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+            let kernel32 = LoadLibraryA(b"kernel32.dll\0".as_ptr());
+            if user32.is_null() || kernel32.is_null() {
+                return false;
+            }
+            let p_open = GetProcAddress(user32, b"OpenClipboard\0".as_ptr());
+            let p_empty = GetProcAddress(user32, b"EmptyClipboard\0".as_ptr());
+            let p_set = GetProcAddress(user32, b"SetClipboardData\0".as_ptr());
+            let p_close = GetProcAddress(user32, b"CloseClipboard\0".as_ptr());
+            let p_alloc = GetProcAddress(kernel32, b"GlobalAlloc\0".as_ptr());
+            let p_lock = GetProcAddress(kernel32, b"GlobalLock\0".as_ptr());
+            let p_unlock = GetProcAddress(kernel32, b"GlobalUnlock\0".as_ptr());
+            let p_free = GetProcAddress(kernel32, b"GlobalFree\0".as_ptr());
+            if p_open.is_null()
+                || p_empty.is_null()
+                || p_set.is_null()
+                || p_close.is_null()
+                || p_alloc.is_null()
+                || p_lock.is_null()
+                || p_unlock.is_null()
+                || p_free.is_null()
+            {
+                return false;
+            }
+            let open_cb: OpenClipboardFn = std::mem::transmute(p_open);
+            let empty_cb: EmptyClipboardFn = std::mem::transmute(p_empty);
+            let set_cb: SetClipboardDataFn = std::mem::transmute(p_set);
+            let close_cb: CloseClipboardFn = std::mem::transmute(p_close);
+            let g_alloc: GlobalAllocFn = std::mem::transmute(p_alloc);
+            let g_lock: GlobalLockFn = std::mem::transmute(p_lock);
+            let g_unlock: GlobalUnlockFn = std::mem::transmute(p_unlock);
+            let g_free: GlobalFreeFn = std::mem::transmute(p_free);
+
+            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = utf16.len() * std::mem::size_of::<u16>();
+            let hmem = g_alloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                return false;
+            }
+            let dst = g_lock(hmem) as *mut u16;
+            if dst.is_null() {
+                let _ = g_free(hmem);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+            let _ = g_unlock(hmem);
+
+            let mut opened = open_cb(std::ptr::null_mut()) != 0;
+            if !opened {
+                std::thread::sleep(Duration::from_millis(2));
+                opened = open_cb(std::ptr::null_mut()) != 0;
+            }
+            if !opened {
+                let _ = g_free(hmem);
+                return false;
+            }
+            let _ = empty_cb();
+            let ok = !set_cb(CF_UNICODETEXT, hmem).is_null();
+            let _ = close_cb();
+            if !ok {
+                let _ = g_free(hmem);
+            }
+            ok
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+/// Writes both LAN IPv4 and Global IPv6 invite addresses cleanly to `menyooStuff/coop_invite.txt`.
+pub fn write_invite_file(stuff_dir: &Path, lan_v4: &str, ipv6: &str) -> Option<PathBuf> {
+    let _ = std::fs::create_dir_all(stuff_dir);
+    let path = stuff_dir.join("coop_invite.txt");
+    let mut out = String::from("# Menyoo-DX12 P2P Co-Op [EXPERIMENTAL] Invite Addresses\n");
+    if !lan_v4.is_empty() {
+        out.push_str(&format!("LAN_IPV4={lan_v4}\n"));
+    }
+    if !ipv6.is_empty() {
+        out.push_str(&format!("GLOBAL_IPV6={ipv6}\n"));
+    }
+    std::fs::write(&path, out).ok()?;
+    Some(path)
 }
 
 /// Detects local routable non-link-local IPv6 address via OS UDP routing lookup (zero packets sent).
@@ -452,17 +875,54 @@ fn bind_dual_stack_udp(port: u16) -> Result<(UdpSocket, u16, bool), String> {
     Ok((sock, actual_port, false))
 }
 
-/// Starts hosting a non-blocking IPv6 (with IPv4 fallback) UDP P2P Co-Op lobby.
+/// Starts hosting a non-blocking IPv6 + paired LAN IPv4 UDP P2P Co-Op lobby with LAN beacon.
 pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
     let _ = leave_lobby();
     let p = if port == 0 { DEFAULT_COOP_PORT } else { port };
     let (sock, actual_port, is_v6) = bind_dual_stack_udp(p)?;
-    let bind_display = if is_v6 {
-        if let Some(v6) = detect_local_ipv6() {
-            format!("[{v6}]:{actual_port}")
-        } else {
-            format!("[::1]:{actual_port}")
-        }
+    // On Windows, `UdpSocket::bind([::]:port)` sets `IPV6_V6ONLY=1` by default, so bind a paired
+    // IPv4 socket on the same port so same-Wi-Fi `192.168.x.x` LAN joins always succeed too!
+    let ipv4_socket = if is_v6 {
+        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            actual_port,
+        )))
+        .ok()
+        .inspect(|s| {
+            let _ = s.set_nonblocking(true);
+        })
+    } else {
+        None
+    };
+    let beacon_tx_socket = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::UNSPECIFIED,
+        0,
+    )))
+    .ok()
+    .inspect(|s| {
+        let _ = s.set_nonblocking(true);
+        let _ = s.set_broadcast(true);
+    });
+    let lan_v4_opt = detect_local_ipv4();
+    let v6_opt = if is_v6 { detect_local_ipv6() } else { None };
+    let lan_ipv4_display = if let Some(v4) = lan_v4_opt {
+        format!("{v4}:{actual_port}")
+    } else if !is_v6 || ipv4_socket.is_some() {
+        format!("127.0.0.1:{actual_port}")
+    } else {
+        String::new()
+    };
+    let ipv6_display = if let Some(v6) = v6_opt {
+        format!("[{v6}]:{actual_port}")
+    } else if is_v6 {
+        format!("[::1]:{actual_port}")
+    } else {
+        String::new()
+    };
+    let bind_display = if !lan_ipv4_display.is_empty() {
+        lan_ipv4_display.clone()
+    } else if !ipv6_display.is_empty() {
+        ipv6_display.clone()
     } else {
         format!("0.0.0.0:{actual_port}")
     };
@@ -471,21 +931,39 @@ pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
     } else {
         player_name.trim().chars().take(12).collect()
     };
+    let local_id = generate_peer_id();
+    // Send one immediate LAN discovery beacon so nearby Wi-Fi players see this host instantly.
+    if let Some(ref bsock) = beacon_tx_socket {
+        let beacon = encode_lan_beacon(local_id, actual_port, 0, &clean_name, v6_opt);
+        let _ = bsock.send_to(
+            &beacon,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, LAN_BEACON_PORT)),
+        );
+    }
     {
         let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         rt.mode = COOP_MODE_HOST;
-        rt.local_peer_id = generate_peer_id();
+        rt.local_peer_id = local_id;
         rt.player_name = clean_name;
         rt.socket = Some(sock);
+        rt.ipv4_socket = ipv4_socket;
+        rt.beacon_tx_socket = beacon_tx_socket;
         rt.bind_port = actual_port;
         rt.bind_display = bind_display.clone();
+        rt.lan_ipv4_display = lan_ipv4_display;
+        rt.ipv6_display = ipv6_display;
         rt.host_addr = None;
         rt.remote_display.clear();
         rt.peers.clear();
         rt.seq = 0;
         rt.last_tx = None;
+        rt.last_tx_probe = None;
+        rt.last_rtt_ms = None;
+        rt.last_beacon_tx = Some(Instant::now());
         rt.last_step = Some(Instant::now());
     }
+    COOP_PEER_COUNT.store(0, Ordering::Release);
+    COOP_NAMETAGS_DIRTY.store(false, Ordering::Release);
     COOP_TX_PACKETS.store(0, Ordering::Relaxed);
     COOP_RX_PACKETS.store(0, Ordering::Relaxed);
     COOP_MODE.store(COOP_MODE_HOST, Ordering::Release);
@@ -493,20 +971,9 @@ pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
     Ok(bind_display)
 }
 
-/// Joins a remote IPv6 `[addr]:port` or IPv4 `addr:port` UDP Co-Op host.
+/// Joins a remote IPv6 `[addr]:port` or IPv4 `addr:port` UDP Co-Op host (auto-appends port & wraps bare IPv6!).
 pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> {
-    let trimmed = peer_addr.trim();
-    if trimmed.is_empty() {
-        return Err("Empty host address".to_owned());
-    }
-    let normalized = if trimmed.starts_with('[') || trimmed.contains(':') && trimmed.matches(':').count() == 1 {
-        trimmed.to_owned()
-    } else if trimmed.contains(':') {
-        // Bare IPv6 address without brackets/port -> wrap with default port!
-        format!("[{trimmed}]:{DEFAULT_COOP_PORT}")
-    } else {
-        format!("{trimmed}:{DEFAULT_COOP_PORT}")
-    };
+    let normalized = normalize_join_addr(peer_addr, DEFAULT_COOP_PORT)?;
     let resolved: SocketAddr = normalized
         .to_socket_addrs()
         .map_err(|e| format!("Invalid address '{normalized}': {e}"))?
@@ -545,42 +1012,64 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         rt.local_peer_id = local_id;
         rt.player_name = clean_name;
         rt.socket = Some(sock);
+        rt.ipv4_socket = None;
+        rt.beacon_tx_socket = None;
         rt.bind_port = local_port;
         rt.bind_display = format!("Client :{local_port}");
+        rt.lan_ipv4_display.clear();
+        rt.ipv6_display.clear();
         rt.host_addr = Some(resolved);
         rt.remote_display = remote_str.clone();
         rt.peers.clear();
         rt.seq = 1;
         rt.last_tx = Some(Instant::now());
+        rt.last_tx_probe = Some(Instant::now());
+        rt.last_rtt_ms = None;
+        rt.last_beacon_tx = None;
         rt.last_step = Some(Instant::now());
     }
+    COOP_PEER_COUNT.store(0, Ordering::Release);
+    COOP_NAMETAGS_DIRTY.store(false, Ordering::Release);
     COOP_MODE.store(COOP_MODE_CLIENT, Ordering::Release);
     COOP_ACTIVE.store(true, Ordering::Release);
     Ok(remote_str)
 }
 
 /// Cleanly leaves the lobby, sends `Bye` to all peers/host, stops any loopback peer, closes the
-/// socket, and returns any spawned remote entity pointers for `hook.rs` to despawn.
+/// sockets, and returns any spawned remote entity pointers for `hook.rs` to despawn.
 pub fn leave_lobby() -> Vec<u64> {
     stop_loopback_test_peer();
     COOP_ACTIVE.store(false, Ordering::Release);
     COOP_MODE.store(COOP_MODE_OFF, Ordering::Release);
+    COOP_PEER_COUNT.store(0, Ordering::Release);
+    COOP_NAMETAGS_DIRTY.store(false, Ordering::Release);
+    COOP_NAMETAG_LAST_HASH.store(0, Ordering::Relaxed);
     let mut to_despawn = Vec::new();
     let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(sock) = rt.socket.take() {
-        let bye = CoopPacket {
-            kind: PKT_BYE,
-            peer_id: rt.local_peer_id,
-            name: rt.player_name.clone(),
-            ..CoopPacket::default()
+    let sock_v6 = rt.socket.take();
+    let sock_v4 = rt.ipv4_socket.take();
+    rt.beacon_tx_socket = None;
+    let bye = CoopPacket {
+        kind: PKT_BYE,
+        peer_id: rt.local_peer_id,
+        name: rt.player_name.clone(),
+        ..CoopPacket::default()
+    }
+    .encode();
+    let send_any = |target: SocketAddr| {
+        if target.is_ipv4()
+            && let Some(ref s4) = sock_v4
+        {
+            let _ = s4.send_to(&bye, target);
+        } else if let Some(ref s) = sock_v6 {
+            let _ = s.send_to(&bye, target);
         }
-        .encode();
-        if let Some(host) = rt.host_addr {
-            let _ = sock.send_to(&bye, host);
-        }
-        for peer in &rt.peers {
-            let _ = sock.send_to(&bye, peer.addr);
-        }
+    };
+    if let Some(host) = rt.host_addr {
+        send_any(host);
+    }
+    for peer in &rt.peers {
+        send_any(peer.addr);
     }
     for peer in rt.peers.drain(..) {
         if peer.spawned_ped_ptr > 0x10000 {
@@ -593,14 +1082,23 @@ pub fn leave_lobby() -> Vec<u64> {
     rt.mode = COOP_MODE_OFF;
     rt.host_addr = None;
     rt.bind_display.clear();
+    rt.lan_ipv4_display.clear();
+    rt.ipv6_display.clear();
     rt.remote_display.clear();
+    rt.last_tx = None;
+    rt.last_tx_probe = None;
+    rt.last_rtt_ms = None;
+    rt.last_beacon_tx = None;
     rt.last_world_sync_hour_min = (255, 255);
     rt.last_world_sync_weather = -999;
+    drop(sock_v6);
+    drop(sock_v4);
     to_despawn
 }
 
 /// Safe shutdown helper called on DLL unload / hook uninstall.
 pub fn shutdown() {
+    stop_lan_discovery();
     let _ = leave_lobby();
 }
 
@@ -760,12 +1258,22 @@ pub fn update_camera_cache(
     vfov_deg: f32,
 ) {
     if let Ok(mut c) = COOP_CAM_CACHE.try_lock() {
+        let moved = !c.valid
+            || (c.pos[0] - pos[0]).abs() > 0.05
+            || (c.pos[1] - pos[1]).abs() > 0.05
+            || (c.pos[2] - pos[2]).abs() > 0.05
+            || (c.fwd[0] - fwd[0]).abs() > 0.005
+            || (c.fwd[1] - fwd[1]).abs() > 0.005
+            || (c.fwd[2] - fwd[2]).abs() > 0.005;
         c.valid = true;
         c.pos = pos;
         c.right = right;
         c.fwd = fwd;
         c.up = up;
         c.vfov_deg = vfov_deg.clamp(20.0, 120.0);
+        if moved && COOP_PEER_COUNT.load(Ordering::Relaxed) > 0 {
+            COOP_NAMETAGS_DIRTY.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -875,13 +1383,19 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         .clamp(0.001, 0.1);
     rt.last_step = Some(now);
 
-    // 1. Drain up to 64 inbound non-blocking UDP datagrams.
+    // 1. Drain up to `MAX_UDP_DRAIN_PER_TICK` (`8`) inbound non-blocking UDP datagrams across
+    //    both IPv6 and paired LAN IPv4 sockets (strict `< 0.05 ms` CPU cap!).
     let mut recv_pkts: Vec<(SocketAddr, CoopPacket)> = Vec::new();
-    if let Some(ref sock) = rt.socket {
-        let mut buf = [0u8; 256];
-        for _ in 0..64 {
+    let mut drained = 0usize;
+    let mut buf = [0u8; 256];
+    for sock_opt in [&rt.socket, &rt.ipv4_socket] {
+        let Some(sock) = sock_opt else {
+            continue;
+        };
+        while drained < MAX_UDP_DRAIN_PER_TICK {
             match sock.recv_from(&mut buf) {
                 Ok((n, src)) if n >= COOP_PACKET_SIZE => {
+                    drained += 1;
                     if let Some(pkt) = CoopPacket::decode(&buf[..n])
                         && pkt.peer_id != 0
                         && pkt.peer_id != rt.local_peer_id
@@ -895,7 +1409,28 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         }
     }
 
+    let send_pkt = |rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr| -> bool {
+        if dst.is_ipv4()
+            && let Some(ref s4) = rt.ipv4_socket
+        {
+            s4.send_to(bytes, dst).is_ok()
+        } else if let Some(ref s) = rt.socket {
+            s.send_to(bytes, dst).is_ok()
+        } else {
+            false
+        }
+    };
+
     let sync_world = COOP_SYNC_WORLD.load(Ordering::Relaxed);
+    if !recv_pkts.is_empty()
+        && let Some(sent_at) = rt.last_tx_probe.take()
+    {
+        let sample_ms = now.duration_since(sent_at).as_millis().min(9999) as u32;
+        rt.last_rtt_ms = Some(match rt.last_rtt_ms {
+            Some(prev) => (prev * 3 + sample_ms) / 4,
+            None => sample_ms,
+        });
+    }
     for (src, pkt) in recv_pkts {
         if pkt.kind == PKT_BYE {
             if let Some(idx) = rt.peers.iter().position(|p| p.peer_id == pkt.peer_id) {
@@ -910,14 +1445,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             continue;
         }
         // Host relays incoming State packets to all OTHER peers cleanly.
-        if rt.mode == COOP_MODE_HOST
-            && pkt.kind == PKT_STATE
-            && let Some(ref sock) = rt.socket
-        {
+        if rt.mode == COOP_MODE_HOST && pkt.kind == PKT_STATE {
             let encoded = pkt.encode();
             for other in &rt.peers {
                 if other.peer_id != pkt.peer_id {
-                    let _ = sock.send_to(&encoded, other.addr);
+                    let _ = send_pkt(&rt, &encoded, other.addr);
                 }
             }
         }
@@ -1025,24 +1557,62 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             seq: rt.seq,
         }
         .encode();
-        if let Some(ref sock) = rt.socket {
-            if rt.mode == COOP_MODE_CLIENT {
-                if let Some(host) = rt.host_addr
-                    && sock.send_to(&pkt, host).is_ok()
-                {
+        if rt.mode == COOP_MODE_CLIENT {
+            if let Some(host) = rt.host_addr
+                && send_pkt(&rt, &pkt, host)
+            {
+                if rt.last_tx_probe.is_none() {
+                    rt.last_tx_probe = Some(now);
+                }
+                COOP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if rt.mode == COOP_MODE_HOST {
+            let mut sent_any = false;
+            for peer in &rt.peers {
+                if send_pkt(&rt, &pkt, peer.addr) {
+                    sent_any = true;
                     COOP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
                 }
-            } else if rt.mode == COOP_MODE_HOST {
-                for peer in &rt.peers {
-                    if sock.send_to(&pkt, peer.addr).is_ok() {
-                        COOP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+            }
+            if sent_any && rt.last_tx_probe.is_none() {
+                rt.last_tx_probe = Some(now);
             }
         }
     }
 
-    // 4. Advance dead-reckoning interpolation for all remote peers.
+    // 3b. Host broadcasts 1 lightweight 48-byte LAN discovery beacon every 2.0 seconds so
+    //     friends on the same Wi-Fi see the lobby in 1 click without typing any IP address!
+    if rt.mode == COOP_MODE_HOST
+        && rt.beacon_tx_socket.is_some()
+        && rt
+            .last_beacon_tx
+            .map_or(true, |prev| now.duration_since(prev) >= Duration::from_secs(2))
+    {
+        rt.last_beacon_tx = Some(now);
+        let v6_parsed = rt
+            .ipv6_display
+            .strip_prefix('[')
+            .and_then(|s| s.split(']').next())
+            .and_then(|s| s.parse::<Ipv6Addr>().ok())
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+        let beacon = encode_lan_beacon(
+            rt.local_peer_id,
+            rt.bind_port,
+            rt.peers.len().min(255) as u8,
+            &rt.player_name,
+            v6_parsed,
+        );
+        if let Some(ref bsock) = rt.beacon_tx_socket {
+            let _ = bsock.send_to(
+                &beacon,
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, LAN_BEACON_PORT)),
+            );
+        }
+    }
+
+    // 4. Advance dead-reckoning interpolation for all remote peers + update lock-free peer count & nametag delta hash!
+    let prev_count = COOP_PEER_COUNT.swap(rt.peers.len(), Ordering::Release);
+    let mut pose_hash: u64 = rt.peers.len() as u64;
     for peer in &mut rt.peers {
         let age = now.duration_since(peer.last_rx).as_secs_f32();
         peer.interp_pos =
@@ -1058,6 +1628,21 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             );
             peer.interp_veh_heading_deg = peer.last_veh_heading_deg;
         }
+        let hp = if peer.in_vehicle {
+            peer.interp_veh_pos
+        } else {
+            peer.interp_pos
+        };
+        // Quantize to ~0.1m steps so stationary peers never churn nametag overlay redraws!
+        let qx = (hp[0] * 10.0).round() as i64 as u64;
+        let qy = (hp[1] * 10.0).round() as i64 as u64;
+        let qz = (hp[2] * 10.0).round() as i64 as u64;
+        pose_hash = pose_hash
+            .wrapping_mul(0x1000_0000_01B3)
+            ^ qx
+            ^ qy.rotate_left(21)
+            ^ qz.rotate_left(42)
+            ^ u64::from(peer.peer_id);
         actions.peers.push(RemotePeerRenderState {
             peer_id: peer.peer_id,
             name: peer.name.clone(),
@@ -1071,6 +1656,15 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             spawned_ped_ptr: peer.spawned_ped_ptr,
             spawned_veh_ptr: peer.spawned_veh_ptr,
         });
+    }
+    if rt.peers.is_empty() {
+        rt.last_rtt_ms = None;
+        COOP_NAMETAGS_DIRTY.store(false, Ordering::Release);
+        COOP_NAMETAG_LAST_HASH.store(0, Ordering::Relaxed);
+    } else if prev_count != rt.peers.len()
+        || COOP_NAMETAG_LAST_HASH.swap(pose_hash, Ordering::Relaxed) != pose_hash
+    {
+        COOP_NAMETAGS_DIRTY.store(true, Ordering::Release);
     }
 
     actions
@@ -1171,6 +1765,216 @@ mod tests {
             assert!(!tags.is_empty());
         }
         let _ = leave_lobby();
+        assert!(!is_active());
+        assert_eq!(status().peer_count, 0);
+        assert!(!should_draw_nametags());
+    }
+
+    #[test]
+    fn v312_coop_fps_gate_lan_beacon_and_smart_join_parser() {
+        let _ = leave_lobby();
+        stop_lan_discovery();
+        assert_eq!(MAX_UDP_DRAIN_PER_TICK, 8);
+
+        // 1. Smart join address normalizer (IPv4, bare IPv6, bracketed IPv6, quotes, default port).
+        assert_eq!(normalize_join_addr("192.168.1.42", 27015).unwrap(), "192.168.1.42:27015");
+        assert_eq!(normalize_join_addr("192.168.1.42:7788", 27015).unwrap(), "192.168.1.42:7788");
+        assert_eq!(normalize_join_addr("2001:db8::1", 27015).unwrap(), "[2001:db8::1]:27015");
+        assert_eq!(normalize_join_addr("[2001:db8::1]", 27015).unwrap(), "[2001:db8::1]:27015");
+        assert_eq!(normalize_join_addr(" \"[2001:db8::1]:7788\" ", 27015).unwrap(), "[2001:db8::1]:7788");
+        assert!(normalize_join_addr("", 27015).is_err());
+
+        // 2. 48-byte `MYCB` LAN beacon encode/decode roundtrip + corruption reject.
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let raw = encode_lan_beacon(0x1234_5678, 27015, 2, "MetroHost", Some(v6));
+        assert_eq!(raw.len(), LAN_BEACON_SIZE);
+        let dec = decode_lan_beacon(&raw, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55)))
+            .expect("decode LAN beacon");
+        assert_eq!(dec.peer_id, 0x1234_5678);
+        assert_eq!(dec.host_name, "MetroHost");
+        assert_eq!(dec.addr, "192.168.1.55:27015");
+        assert_eq!(dec.ipv6_addr, "[2001:db8::1]:27015");
+        assert_eq!(dec.peer_count, 2);
+        let mut bad = raw;
+        bad[0] = b'Z';
+        assert!(decode_lan_beacon(&bad, IpAddr::V4(Ipv4Addr::LOCALHOST)).is_none());
+
+        // 3. Zero-peer solo host MUST report `should_draw_nametags() == false` (0.00 ms overlay!).
+        let _ = host_lobby(17789, "SoloHost").expect("host solo");
+        assert!(is_active());
+        assert_eq!(status().peer_count, 0);
+        assert!(!should_draw_nametags(), "0-peer host must NOT force 30 Hz 4K nametag uploads!");
+        assert!(!nametags_need_redraw());
+
+        // 4. Write invite file round-trip.
+        let dir = std::env::temp_dir().join("menyoo_v312_coop_invite_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let inv = write_invite_file(&dir, "192.168.1.55:27015", "[2001:db8::1]:27015")
+            .expect("write invite");
+        let text = std::fs::read_to_string(&inv).expect("read invite");
+        assert!(text.contains("LAN_IPV4=192.168.1.55:27015"));
+        assert!(text.contains("GLOBAL_IPV6=[2001:db8::1]:27015"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let _ = leave_lobby();
+        stop_lan_discovery();
+    }
+
+    #[test]
+    fn v313_coop_full_p2p_stress_fuzz_rtt_and_socket_teardown_test() {
+        let _ = leave_lobby();
+        stop_lan_discovery();
+
+        // 1. Dual-stack Host on port 17792 accepts BOTH real IPv4 (`127.0.0.1`) AND IPv6 (`[::1]`) clients!
+        let port = 17792u16;
+        let _ = host_lobby(port, "StressHost").expect("bind stress host");
+        let local = LocalCoopFrame {
+            pos: [50.0, 60.0, 10.0],
+            heading_deg: 90.0,
+            hour: 18,
+            minute: 30,
+            weather_id: 2,
+            ..LocalCoopFrame::default()
+        };
+
+        let c4 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind v4 client");
+        let _ = c4.set_nonblocking(true);
+        let dst4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let hello4 = CoopPacket {
+            kind: PKT_HELLO,
+            peer_id: 0x1000_0004,
+            name: "PeerV4".to_owned(),
+            pos: [55.0, 62.0, 10.0],
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        let _ = c4.send_to(&hello4.encode(), dst4);
+
+        let c6_opt = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            0,
+            0,
+            0,
+        )))
+        .ok();
+        let dst6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
+        if let Some(ref c6) = c6_opt {
+            let _ = c6.set_nonblocking(true);
+            let hello6 = CoopPacket {
+                kind: PKT_HELLO,
+                peer_id: 0x1000_0006,
+                name: "PeerV6".to_owned(),
+                pos: [65.0, 72.0, 10.0],
+                seq: 1,
+                ..CoopPacket::default()
+            };
+            let _ = c6.send_to(&hello6.encode(), dst6);
+        }
+
+        // 2. Rapid 100-packet stream + out-of-order + duplicate + truncated + NaN fuzz -> 0 panics!
+        for seq in 0..100u16 {
+            let p = CoopPacket {
+                kind: PKT_STATE,
+                peer_id: 0x1000_0004,
+                name: "PeerV4".to_owned(),
+                pos: [55.0 + f32::from(seq) * 0.1, 62.0, 10.0],
+                vel: [1.0, 0.0, 0.0],
+                seq: if seq % 5 == 0 { seq.saturating_sub(2) } else { seq },
+                ..CoopPacket::default()
+            };
+            let _ = c4.send_to(&p.encode(), dst4);
+            if seq % 10 == 0 {
+                // Send truncated, wrong-magic, and NaN-poisoned fuzz packets -> MUST be rejected cleanly!
+                let _ = c4.send_to(&[0xDE, 0xAD, 0xBE, 0xEF], dst4);
+                let mut nan_buf = p.encode();
+                nan_buf[32..36].copy_from_slice(&f32::NAN.to_le_bytes());
+                let _ = c4.send_to(&nan_buf, dst4);
+            }
+            if seq % 8 == 0 {
+                let _ = tick_network_and_peers(&local);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let mut act = CoopTickActions::default();
+        for _ in 0..16 {
+            act = tick_network_and_peers(&local);
+        }
+        assert!(
+            act.peers.iter().any(|p| p.peer_id == 0x1000_0004),
+            "IPv4 client must be synced on host"
+        );
+        if c6_opt.is_some() {
+            assert!(
+                act.peers.iter().any(|p| p.peer_id == 0x1000_0006),
+                "IPv6 client must be synced on dual-stack host"
+            );
+        }
+        // Attach fake entity pointers and verify clean `PKT_BYE` emits despawn + drops peer count!
+        set_peer_entity_ptrs(0x1000_0004, 0x0000_0002_0001_0000, 0x0000_0002_0002_0000);
+        let bye4 = CoopPacket {
+            kind: PKT_BYE,
+            peer_id: 0x1000_0004,
+            name: "PeerV4".to_owned(),
+            ..CoopPacket::default()
+        };
+        let _ = c4.send_to(&bye4.encode(), dst4);
+        std::thread::sleep(Duration::from_millis(15));
+        let bye_act = tick_network_and_peers(&local);
+        assert!(bye_act.despawn_entities.contains(&0x0000_0002_0001_0000));
+        assert!(bye_act.despawn_entities.contains(&0x0000_0002_0002_0000));
+        assert!(!bye_act.peers.iter().any(|p| p.peer_id == 0x1000_0004));
+        let _ = leave_lobby();
+
+        // 3. Client RTT measurement & CONNECTING (0 peers) -> CONNECTED (1 peer + rtt_ms) transition!
+        let echo_host = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind mock host");
+        let _ = echo_host.set_nonblocking(true);
+        let echo_port = echo_host.local_addr().expect("host addr").port();
+        let _ = join_lobby(&format!("127.0.0.1:{echo_port}"), "ClientOne").expect("join mock host");
+        let st_before = status();
+        assert_eq!(st_before.mode, COOP_MODE_CLIENT);
+        assert_eq!(st_before.peer_count, 0);
+        assert_eq!(st_before.remote_port, echo_port);
+        assert_eq!(st_before.rtt_ms, None);
+
+        std::thread::sleep(Duration::from_millis(10));
+        let mut rbuf = [0u8; 256];
+        let (_, client_src) = echo_host.recv_from(&mut rbuf).expect("host received client hello");
+        let reply = CoopPacket {
+            kind: PKT_STATE,
+            flags: FLAG_IS_HOST | FLAG_SYNC_WORLD,
+            peer_id: 0x5555_1234,
+            name: "MockHost".to_owned(),
+            pos: [10.0, 20.0, 5.0],
+            hour: 21,
+            minute: 45,
+            weather_id: 4,
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        let _ = echo_host.send_to(&reply.encode(), client_src);
+        std::thread::sleep(Duration::from_millis(10));
+        let c_act = tick_network_and_peers(&local);
+        assert_eq!(c_act.peers.len(), 1);
+        assert_eq!(c_act.sync_clock, Some((21, 45)));
+        assert_eq!(c_act.sync_weather, Some(4));
+        let st_after = status();
+        assert_eq!(st_after.peer_count, 1);
+        assert!(st_after.rtt_ms.is_some(), "RTT ping must populate once host replies!");
+        drop(echo_host);
+
+        // 4. Rapid Host -> Stop -> Join -> Leave socket teardown leak check (5 cycles, 0 AddrInUse!).
+        for _ in 0..5 {
+            let _ = host_lobby(port, "CycleHost").expect("re-host on same port without AddrInUse");
+            assert!(is_active());
+            let _ = leave_lobby();
+            assert!(!is_active());
+            let _ = join_lobby(&format!("127.0.0.1:{port}"), "CycleClient").expect("cycle join");
+            let _ = leave_lobby();
+            assert!(!is_active());
+        }
+        shutdown();
         assert!(!is_active());
         assert_eq!(status().peer_count, 0);
     }

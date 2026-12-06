@@ -84,17 +84,35 @@ pub fn slugify(s: &str) -> String {
 pub fn vehicle_category_slug(category: &str, name: &str) -> &'static str {
     let c = category.to_ascii_lowercase();
     let n = name.to_ascii_lowercase();
-    if c.contains("bike") || c.contains("cycle") {
+    if c.contains("bike") || c.contains("cycle") || c.contains("motor") {
         return "bikes";
     }
     if c.contains("boat") || c.contains("water") {
         return "boats";
     }
-    if c.contains("heli") {
+    if c.contains("heli") || c.contains("blimp") {
         return "helicopters";
     }
     if c.contains("plane") || c.contains("air") || c.contains("jet") {
         return "planes";
+    }
+    if c.contains("emergency") || c.contains("military") || c.contains("armored") || c.contains("weaponized") {
+        return "emergency";
+    }
+    if c.contains("super") || c.contains("sport") {
+        return "super";
+    }
+    if c.contains("muscle") {
+        return "muscle";
+    }
+    if c.contains("suv") || c.contains("van") {
+        return "suv";
+    }
+    if c.contains("industrial") || c.contains("utility") || c.contains("off-road") || c.contains("offroad") {
+        return "trucks";
+    }
+    if c.contains("trailer") || c.contains("train") || c.contains("comm") || c.contains("service") {
+        return "commercial";
     }
     if n.contains("bison")
         || n.contains("truck")
@@ -652,5 +670,20 @@ mod tests {
         assert!(cache.entries.contains_key(&dir.join("car_000.png")));
         assert!(!cache.entries.contains_key(&dir.join("car_001.png")));
         assert!(cache.entries.contains_key(&dir.join(format!("car_{:03}.png", PreviewCache::MAX_ENTRIES))));
+    }
+
+    #[test]
+    fn v313_vehicle_category_slug_supports_all_schema_v31_classes() {
+        assert_eq!(vehicle_category_slug("Motorcycles", "Pulsebike"), "bikes");
+        assert_eq!(vehicle_category_slug("Super", "Apex GT"), "super");
+        assert_eq!(vehicle_category_slug("Sports", "Apex Coupe"), "super");
+        assert_eq!(vehicle_category_slug("Muscle", "Classic V8"), "muscle");
+        assert_eq!(vehicle_category_slug("SUVs", "Touring 4x4"), "suv");
+        assert_eq!(vehicle_category_slug("Vans", "Cargo Box"), "suv");
+        assert_eq!(vehicle_category_slug("Emergency", "City Unit"), "emergency");
+        assert_eq!(vehicle_category_slug("Military", "Armored Carrier"), "emergency");
+        assert_eq!(vehicle_category_slug("Off-Road", "Dune Buggy"), "trucks");
+        assert_eq!(vehicle_category_slug("Industrial", "Heavy Hauler"), "trucks");
+        assert_eq!(vehicle_category_slug("Trains", "Freight Loco"), "commercial");
     }
 }

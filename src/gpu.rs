@@ -18,6 +18,7 @@ use super::menu::BRIDGE;
 use super::render::{CANVAS_H, CANVAS_W};
 
 struct InflightSnap {
+    device_ptr: usize,
     buffer: ID3D12Resource,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     path: PathBuf,
@@ -62,6 +63,41 @@ pub(crate) fn take_preview_cache_stale() -> bool {
 
 pub fn composited_png_pending() -> bool {
     SNAP_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Retires any completed in-flight backbuffer snapshot for `device_ptr` right after
+/// `ctx.wait_idle()` and BEFORE `IDXGISwapChain::ResizeBuffers*` runs, freeing the
+/// readback staging buffer cleanly with zero COM/VRAM leak across resolution or HDR switches.
+pub fn on_swapchain_resize(device_ptr: usize) {
+    if !SNAP_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let done = {
+        let mut g = SNAP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = if g.inflight.as_ref().is_some_and(|s| s.device_ptr == device_ptr) {
+            g.inflight.take()
+        } else {
+            None
+        };
+        if g.requested.is_none() && g.inflight.is_none() {
+            SNAP_ACTIVE.store(false, Ordering::Release);
+        }
+        taken
+    };
+    if let Some(snap) = done {
+        save_inflight_png(&snap);
+    }
+}
+
+/// Releases all D3D12 resources (`GpuSurface` + upload ring + in-flight readback buffer)
+/// owned by `device_ptr` once its command queue has drained and no swapchains remain on it.
+/// Prevents zombie `ID3D12Device` leaks and pointer-reuse (ABA) hazards on device recreation.
+pub fn release_device_resources(device_ptr: usize) {
+    on_swapchain_resize(device_ptr);
+    let mut guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|s| s.device_ptr == device_ptr) {
+        *guard = None;
+    }
 }
 
 /// Runs only the backbuffer readback state machine (when the menu/HUD itself is hidden).
@@ -116,14 +152,26 @@ fn f16_to_srgb_u8(h: u16) -> u8 {
 fn save_inflight_png(snap: &InflightSnap) {
     let fp = snap.footprint.Footprint;
     let (w, h, pitch) = (fp.Width as usize, fp.Height as usize, fp.RowPitch as usize);
+    let bpp: usize = match fp.Format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => 8,
+        _ => 4,
+    };
+    let min_row_bytes = w.saturating_mul(bpp);
+    if w == 0 || h == 0 || min_row_bytes == 0 || pitch < min_row_bytes {
+        tracing::warn!(w, h, pitch, "Menyoo composited PNG skipped degenerate footprint");
+        return;
+    }
+    let Some(total_bytes) = pitch.checked_mul(h) else {
+        return;
+    };
     let mut data = std::ptr::null_mut();
-    // SAFETY: `ready_at_frame` waited >=4 presents so the GPU copy is retired.
+    // SAFETY: `ready_at_frame` waited >=4 presents (or caller drained GPU via `wait_idle`) so the GPU copy is retired.
     unsafe {
         if snap.buffer.Map(0, None, Some(&mut data)).is_err() {
             tracing::warn!(path = %snap.path.display(), "Menyoo composited PNG Map failed");
             return;
         }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), total_bytes);
         if snap.crop_preview {
             // Crop clean 16:9 center-right 3D viewport (clear of left menu panel) -> 320x180 RGBA PNG!
             let dst_w = super::previews::PREVIEW_W;
@@ -313,11 +361,18 @@ fn step_composited_snapshot(
     if g.inflight.is_none()
         && let Some((path, crop_preview)) = g.requested.take()
     {
+        let dev_ptr = windows::core::Interface::as_raw(device) as usize;
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0u64;
         // SAFETY: `back` is a live swapchain backbuffer in `RENDER_TARGET` state.
         unsafe {
             let desc = back.GetDesc();
+            if desc.Width == 0 || desc.Height == 0 {
+                if g.requested.is_none() && g.inflight.is_none() {
+                    SNAP_ACTIVE.store(false, Ordering::Release);
+                }
+                return;
+            }
             device.GetCopyableFootprints(
                 &desc,
                 0,
@@ -328,6 +383,17 @@ fn step_composited_snapshot(
                 None,
                 Some(&mut total),
             );
+            if total == 0
+                || total == u64::MAX
+                || footprint.Footprint.Width == 0
+                || footprint.Footprint.Height == 0
+                || footprint.Footprint.RowPitch == 0
+            {
+                if g.requested.is_none() && g.inflight.is_none() {
+                    SNAP_ACTIVE.store(false, Ordering::Release);
+                }
+                return;
+            }
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_READBACK,
                 ..Default::default()
@@ -388,6 +454,7 @@ fn step_composited_snapshot(
                 std::mem::ManuallyDrop::drop(&mut (*to_rt.Anonymous.Transition).pResource);
 
                 g.inflight = Some(InflightSnap {
+                    device_ptr: dev_ptr,
                     buffer,
                     footprint,
                     path,
@@ -421,6 +488,19 @@ struct GpuSurface {
 // SAFETY: D3D12 resources and persistently mapped upload buffers are accessed only
 // under `SURFACE`'s mutex on the present path.
 unsafe impl Send for GpuSurface {}
+
+impl Drop for GpuSurface {
+    fn drop(&mut self) {
+        for (up, ptr) in self.uploads.iter().zip(self.mapped.iter_mut()) {
+            if !ptr.is_null() {
+                unsafe {
+                    up.Unmap(0, None);
+                }
+                *ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
 
 static SURFACE: Mutex<Option<GpuSurface>> = Mutex::new(None);
 
@@ -524,17 +604,32 @@ impl GpuSurface {
             let range = D3D12_RANGE { Begin: 0, End: 0 };
             for mapped_slot in &mut mapped_arr {
                 let mut up: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(
+                if let Err(e) = device.CreateCommittedResource(
                     &upload_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &buf_desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
                     &mut up,
-                )?;
-                let up = up.ok_or_else(windows::core::Error::empty)?;
+                ) {
+                    for prev in &uploads_vec {
+                        prev.Unmap(0, None);
+                    }
+                    return Err(e);
+                }
+                let Some(up) = up else {
+                    for prev in &uploads_vec {
+                        prev.Unmap(0, None);
+                    }
+                    return Err(windows::core::Error::empty());
+                };
                 let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                up.Map(0, Some(&range), Some(&mut ptr))?;
+                if let Err(e) = up.Map(0, Some(&range), Some(&mut ptr)) {
+                    for prev in &uploads_vec {
+                        prev.Unmap(0, None);
+                    }
+                    return Err(e);
+                }
                 *mapped_slot = ptr.cast::<u8>();
                 uploads_vec.push(up);
             }
@@ -885,5 +980,12 @@ mod tests {
         assert_eq!((clamped.0, clamped.1, clamped.2, clamped.3), (1800, 1000, 120, 80));
         assert_eq!(resolve_upload_rect(Some([300, 300, 300, 400]), true), None);
         assert_eq!(resolve_upload_rect(Some([400, 300, 200, 400]), true), None);
+    }
+
+    #[test]
+    fn resize_and_device_release_hooks_stay_clean_when_idle() {
+        on_swapchain_resize(0xCAFE_BABE);
+        release_device_resources(0xCAFE_BABE);
+        assert!(!composited_png_pending());
     }
 }

@@ -5,7 +5,7 @@
 //! using a single root descriptor table + 3-vertex fullscreen triangle (`DrawInstanced(3, 1, 0, 0)`).
 
 #[cfg(windows)]
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::{
@@ -82,6 +82,43 @@ unsafe impl Send for ScratchCopy {}
 
 #[cfg(windows)]
 static POSTFX_SCRATCH: Mutex<Vec<ScratchCopy>> = Mutex::new(Vec::new());
+
+/// Cached compiled DXBC shader bytecode (compiled once per process via `D3DCompile`,
+/// avoiding repeated FXC stalls on SDR <-> HDR10 <-> scRGB format switches or device resets!).
+#[cfg(windows)]
+static QUAD_SHADER_CACHE: OnceLock<Option<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
+#[cfg(windows)]
+static POSTFX_SHADER_CACHE: OnceLock<Option<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
+
+#[cfg(windows)]
+const MAX_CACHED_PIPELINES_PER_DEV: usize = 8;
+#[cfg(windows)]
+const MAX_POSTFX_SCRATCH_PER_DEV: usize = 2;
+
+/// Releases old-resolution / old-format Post-FX scratch textures for `device_ptr` right after
+/// `ctx.wait_idle()` and BEFORE `IDXGISwapChain::ResizeBuffers*` allocates new backbuffers,
+/// immediately reclaiming 33-66 MB of VRAM on resolution / fullscreen / HDR switches!
+#[cfg(windows)]
+pub fn on_swapchain_resize(device_ptr: usize) {
+    let mut scratch = POSTFX_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    scratch.retain(|s| s.device_ptr != device_ptr);
+}
+
+/// Releases ALL cached pipelines, descriptor heaps, and scratch textures associated with
+/// `device_ptr` once its command queue has drained and no swapchains remain on it.
+/// Prevents zombie `ID3D12Device` leaks and pointer-reuse (ABA) hazards on device recreation.
+#[cfg(windows)]
+pub fn release_device_resources(device_ptr: usize) {
+    on_swapchain_resize(device_ptr);
+    PIPELINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| p.device_ptr != device_ptr);
+    POSTFX_PIPELINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| p.device_ptr != device_ptr);
+}
 
 #[cfg(windows)]
 const POSTFX_SHADER_SRC: &str = r#"
@@ -232,14 +269,41 @@ fn compile_hlsl_src(src: &str, entry: PCSTR, target: PCSTR) -> Option<ID3DBlob> 
 }
 
 #[cfg(windows)]
-fn compile_hlsl(entry: PCSTR, target: PCSTR) -> Option<ID3DBlob> {
-    compile_hlsl_src(SHADER_SRC, entry, target)
+fn blob_to_vec(blob: &ID3DBlob) -> Vec<u8> {
+    unsafe {
+        std::slice::from_raw_parts(
+            blob.GetBufferPointer().cast::<u8>(),
+            blob.GetBufferSize(),
+        )
+        .to_vec()
+    }
+}
+
+#[cfg(windows)]
+fn cached_quad_shaders() -> Option<&'static (Vec<u8>, Vec<u8>)> {
+    QUAD_SHADER_CACHE
+        .get_or_init(|| {
+            let vs = compile_hlsl_src(SHADER_SRC, s!("VSMain"), s!("vs_5_0"))?;
+            let ps = compile_hlsl_src(SHADER_SRC, s!("PSMain"), s!("ps_5_0"))?;
+            Some((blob_to_vec(&vs), blob_to_vec(&ps)))
+        })
+        .as_ref()
+}
+
+#[cfg(windows)]
+fn cached_postfx_shaders() -> Option<&'static (Vec<u8>, Vec<u8>)> {
+    POSTFX_SHADER_CACHE
+        .get_or_init(|| {
+            let vs = compile_hlsl_src(POSTFX_SHADER_SRC, s!("VSMain"), s!("vs_5_0"))?;
+            let ps = compile_hlsl_src(POSTFX_SHADER_SRC, s!("PSMain"), s!("ps_5_0"))?;
+            Some((blob_to_vec(&vs), blob_to_vec(&ps)))
+        })
+        .as_ref()
 }
 
 #[cfg(windows)]
 fn create_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<QuadPipeline> {
-    let vs = compile_hlsl(s!("VSMain"), s!("vs_5_0"))?;
-    let ps = compile_hlsl(s!("PSMain"), s!("ps_5_0"))?;
+    let (vs, ps) = cached_quad_shaders()?;
 
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -294,12 +358,12 @@ fn create_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<QuadPip
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
             VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: vs.GetBufferPointer(),
-                BytecodeLength: vs.GetBufferSize(),
+                pShaderBytecode: vs.as_ptr().cast(),
+                BytecodeLength: vs.len(),
             },
             PS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ps.GetBufferPointer(),
-                BytecodeLength: ps.GetBufferSize(),
+                pShaderBytecode: ps.as_ptr().cast(),
+                BytecodeLength: ps.len(),
             },
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
@@ -365,8 +429,7 @@ fn create_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<QuadPip
 
 #[cfg(windows)]
 fn create_postfx_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<QuadPipeline> {
-    let vs = compile_hlsl_src(POSTFX_SHADER_SRC, s!("VSMain"), s!("vs_5_0"))?;
-    let ps = compile_hlsl_src(POSTFX_SHADER_SRC, s!("PSMain"), s!("ps_5_0"))?;
+    let (vs, ps) = cached_postfx_shaders()?;
 
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -434,12 +497,12 @@ fn create_postfx_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
             VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: vs.GetBufferPointer(),
-                BytecodeLength: vs.GetBufferSize(),
+                pShaderBytecode: vs.as_ptr().cast(),
+                BytecodeLength: vs.len(),
             },
             PS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ps.GetBufferPointer(),
-                BytecodeLength: ps.GetBufferSize(),
+                pShaderBytecode: ps.as_ptr().cast(),
+                BytecodeLength: ps.len(),
             },
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
@@ -521,6 +584,9 @@ pub fn record_fullscreen_quad(
 ) -> bool {
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let back_desc = unsafe { back.GetDesc() };
+    if back_desc.Width == 0 || back_desc.Height == 0 {
+        return false;
+    }
     let rtv_fmt = normalize_rtv_format(back_desc.Format);
     let mut guard = PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|p| p.device_ptr == dev_ptr);
@@ -530,6 +596,9 @@ pub fn record_fullscreen_quad(
         let Some(new_p) = create_pipeline(device, rtv_fmt) else {
             return false;
         };
+        if guard.len() >= MAX_CACHED_PIPELINES_PER_DEV {
+            guard.remove(0);
+        }
         guard.push(new_p);
         guard.len() - 1
     };
@@ -615,6 +684,9 @@ pub fn record_postfx(
 ) -> bool {
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let back_desc = unsafe { back.GetDesc() };
+    if back_desc.Width == 0 || back_desc.Height == 0 {
+        return false;
+    }
     let rtv_fmt = normalize_rtv_format(back_desc.Format);
     let mut guard = POSTFX_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|p| p.device_ptr == dev_ptr);
@@ -624,6 +696,9 @@ pub fn record_postfx(
         let Some(new_p) = create_postfx_pipeline(device, rtv_fmt) else {
             return false;
         };
+        if guard.len() >= MAX_CACHED_PIPELINES_PER_DEV {
+            guard.remove(0);
+        }
         guard.push(new_p);
         guard.len() - 1
     };
@@ -731,6 +806,9 @@ pub fn record_postfx_on_backbuffer(
 ) -> bool {
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let back_desc = unsafe { back.GetDesc() };
+    if back_desc.Width == 0 || back_desc.Height == 0 {
+        return false;
+    }
     let srv_fmt = normalize_rtv_format(if format == DXGI_FORMAT_UNKNOWN {
         back_desc.Format
     } else {
@@ -774,7 +852,7 @@ pub fn record_postfx_on_backbuffer(
         };
         match (ok, tex) {
             (Ok(()), Some(t)) => {
-                if scratch_guard.len() >= 4 {
+                if scratch_guard.len() >= MAX_POSTFX_SCRATCH_PER_DEV {
                     scratch_guard.remove(0);
                 }
                 scratch_guard.push(ScratchCopy {
@@ -836,4 +914,50 @@ pub fn record_postfx_on_backbuffer(
         std::mem::ManuallyDrop::drop(&mut (*s_to_dst.Anonymous.Transition).pResource);
     }
     ok
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rtv_format_cached_shaders_and_resize_release_safety() {
+        assert_eq!(
+            normalize_rtv_format(DXGI_FORMAT_R8G8B8A8_TYPELESS),
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            normalize_rtv_format(DXGI_FORMAT_B8G8R8A8_TYPELESS),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            normalize_rtv_format(DXGI_FORMAT_R10G10B10A2_TYPELESS),
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            normalize_rtv_format(DXGI_FORMAT_R16G16B16A16_TYPELESS),
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        );
+        assert_eq!(
+            normalize_rtv_format(DXGI_FORMAT_R10G10B10A2_UNORM),
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+
+        // Shader bytecode compiles once via FXC and returns the exact same cached buffer on reuse.
+        let q1 = cached_quad_shaders().expect("quad shaders compile");
+        let q2 = cached_quad_shaders().expect("quad shaders cached");
+        assert!(!q1.0.is_empty() && !q1.1.is_empty());
+        assert_eq!(q1.0.as_ptr(), q2.0.as_ptr());
+        assert_eq!(q1.1.as_ptr(), q2.1.as_ptr());
+
+        let p1 = cached_postfx_shaders().expect("postfx shaders compile");
+        let p2 = cached_postfx_shaders().expect("postfx shaders cached");
+        assert!(!p1.0.is_empty() && !p1.1.is_empty());
+        assert_eq!(p1.0.as_ptr(), p2.0.as_ptr());
+        assert_eq!(p1.1.as_ptr(), p2.1.as_ptr());
+
+        // Resize & teardown hooks execute cleanly even with no active device entries.
+        on_swapchain_resize(0xDEAD_BEEF);
+        release_device_resources(0xDEAD_BEEF);
+    }
 }

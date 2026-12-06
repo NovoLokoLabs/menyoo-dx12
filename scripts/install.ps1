@@ -20,11 +20,144 @@ param(
     [switch]$Interactive,
     [switch]$Uninstall,
     [switch]$SkipBuild,
-    [switch]$LaunchPreview
+    [switch]$LaunchPreview,
+    [switch]$AllowCoopFirewall,
+    [switch]$RemoveCoopFirewall
 )
 
 $ErrorActionPreference = 'Stop'
-$RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
+$RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
+
+function Copy-TreeLiteral([string]$SrcDir, [string]$DstDir) {
+    if (-not $SrcDir -or (-not (Test-Path -LiteralPath $SrcDir -PathType Container))) { return }
+    if (-not (Test-Path -LiteralPath $DstDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $DstDir -Force | Out-Null
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $SrcDir -Force -ErrorAction SilentlyContinue)) {
+        $dstPath = Join-Path $DstDir $item.Name
+        if ($item.PSIsContainer) {
+            Copy-TreeLiteral $item.FullName $dstPath
+        } else {
+            if (Test-Path -LiteralPath $dstPath -PathType Leaf) {
+                try {
+                    $fi = Get-Item -LiteralPath $dstPath -Force -ErrorAction SilentlyContinue
+                    if ($fi -and $fi.IsReadOnly) { $fi.IsReadOnly = $false }
+                } catch {}
+            }
+            Copy-Item -LiteralPath $item.FullName -Destination $dstPath -Force
+        }
+    }
+}
+
+function Unblock-MenyooFiles([string]$RootDir) {
+    if (-not $RootDir -or (-not (Test-Path -LiteralPath $RootDir -PathType Container))) { return }
+    try {
+        foreach ($f in @(Get-ChildItem -LiteralPath $RootDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Extension -match '^\.(dll|exe|ps1|cmd|bat|json)$')
+        })) {
+            try { Unblock-File -LiteralPath $f.FullName -ErrorAction SilentlyContinue } catch {}
+        }
+    } catch {}
+}
+
+function Copy-ProxyDllSafe([string]$SrcDll, [string]$DstDll, [string]$TargetDir) {
+    if (Test-Path -LiteralPath $DstDll -PathType Leaf) {
+        try {
+            $fi = Get-Item -LiteralPath $DstDll -Force -ErrorAction SilentlyContinue
+            if ($fi -and $fi.IsReadOnly) {
+                $fi.IsReadOnly = $false
+                Write-Host "[Repair] Cleared Read-Only attribute on existing $DstDll" -ForegroundColor Yellow
+            }
+        } catch {}
+    }
+    try {
+        Copy-Item -LiteralPath $SrcDll -Destination $DstDll -Force -ErrorAction Stop
+    } catch {
+        $lockers = @()
+        try {
+            $normDir = $TargetDir.TrimEnd('\') + '\'
+            foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+                if ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($normDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $lockers += ("{0} (PID {1})" -f $p.Name, $p.ProcessId)
+                }
+            }
+        } catch {}
+        Write-Host ""
+        Write-Host "  [!] FAILED TO WRITE '$DstDll' (file is locked or access denied)!" -ForegroundColor Red
+        if ($lockers.Count -gt 0) {
+            Write-Host ("      Running process locking this folder: {0}" -f ($lockers -join ", ")) -ForegroundColor Yellow
+        }
+        Write-Host "      Close your running game/runner completely (check Task Manager) and re-run Install-Menyoo.cmd." -ForegroundColor Yellow
+        Write-Host "      (If installed under Program Files, right-click Install-Menyoo.cmd -> Run as Administrator.)" -ForegroundColor Yellow
+        Write-Host ""
+        throw "Could not copy dxgi.dll to '$DstDll': $($_.Exception.Message)"
+    }
+}
+
+$COOP_FW_RULE_NAME = "Menyoo DX12 P2P Co-Op (UDP 7788/27016)"
+
+function Test-IsAdministrator {
+    try {
+        $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $pr = New-Object System.Security.Principal.WindowsPrincipal($id)
+        return $pr.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Test-CoopFirewallRuleExists {
+    try {
+        $null = & netsh advfirewall firewall show rule name="$COOP_FW_RULE_NAME" 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-CoopFirewallRule([switch]$Remove) {
+    if (-not (Test-IsAdministrator)) {
+        $flag = if ($Remove) { "-RemoveCoopFirewall" } else { "-AllowCoopFirewall" }
+        Write-Host ""
+        if ($Remove) {
+            Write-Host "  [Firewall] Requesting Administrator permission to remove '$COOP_FW_RULE_NAME'..." -ForegroundColor Yellow
+        } else {
+            Write-Host "  [Firewall] Requesting Administrator permission to allow Co-Op UDP ports 7788 & 27016..." -ForegroundColor Cyan
+        }
+        try {
+            $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", $flag)
+            $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+            if ($proc.ExitCode -eq 0) {
+                if ($Remove) {
+                    Write-Host "  [Firewall] Removed Windows Firewall rule '$COOP_FW_RULE_NAME'." -ForegroundColor Green
+                } else {
+                    Write-Host "  [Firewall] Allowed Inbound & Outbound UDP 7788, 27016 ('$COOP_FW_RULE_NAME')!" -ForegroundColor Green
+                }
+            } else {
+                Write-Host "  [Firewall] Elevated netsh exited with code $($proc.ExitCode)." -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "  [Firewall] Elevation cancelled or unavailable ($($_.Exception.Message))." -ForegroundColor Yellow
+        }
+        return
+    }
+
+    # Remove any prior rules with the same exact name so re-running stays idempotent (zero duplicates).
+    $null = & netsh advfirewall firewall delete rule name="$COOP_FW_RULE_NAME" 2>$null
+    if ($Remove) {
+        Write-Host "[Firewall] Removed Windows Firewall rule '$COOP_FW_RULE_NAME'." -ForegroundColor Green
+        return
+    }
+
+    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=in action=allow protocol=UDP localport=7788,27016 enable=yes
+    $rcIn = $LASTEXITCODE
+    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=out action=allow protocol=UDP localport=7788,27016 enable=yes
+    $rcOut = $LASTEXITCODE
+    if ($rcIn -ne 0 -or $rcOut -ne 0) {
+        throw "netsh advfirewall failed (in=$rcIn, out=$rcOut)"
+    }
+    Write-Host "[Firewall] Added Inbound & Outbound UDP 7788, 27016 rule '$COOP_FW_RULE_NAME'." -ForegroundColor Green
+}
 
 function Show-Banner {
     Write-Host ""
@@ -86,6 +219,19 @@ function Ensure-Built {
     if (-not $bins.Dll) { throw "Expected dxgi.dll after build." }
     if (-not $bins.Exe) { throw "Expected menyoo-preview.exe after build." }
     return $bins
+}
+
+function Get-RvaSchemaVersion([string]$Path) {
+    if (-not $Path -or (-not (Test-Path -LiteralPath $Path -PathType Leaf))) { return 0 }
+    try {
+        $j = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($null -ne $j.schema_version) {
+            return [int]$j.schema_version
+        }
+        return 0
+    } catch {
+        return 0
+    }
 }
 
 function Get-PopulatedRvaCount([string]$Path) {
@@ -191,11 +337,15 @@ function Test-ExeImportsDx12([string]$ExePath) {
             $optSize = $br.ReadUInt16()
             $fs.Position = $peOff + 24
             $magic = $br.ReadUInt16()
-            $impDirOff = if ($magic -eq 0x020B) { $peOff + 24 + 120 } elseif ($magic -eq 0x010B) { $peOff + 24 + 104 } else { return $false }
+            $impDirOff   = if ($magic -eq 0x020B) { $peOff + 24 + 120 } elseif ($magic -eq 0x010B) { $peOff + 24 + 104 } else { return $false }
+            $delayDirOff = if ($magic -eq 0x020B) { $peOff + 24 + 216 } elseif ($magic -eq 0x010B) { $peOff + 24 + 200 } else { return $false }
             $fs.Position = $impDirOff
             $impRva = $br.ReadUInt32()
             $null = $br.ReadUInt32()
-            if ($impRva -eq 0 -or $numSec -eq 0 -or $numSec -gt 96) { return $false }
+            $fs.Position = $delayDirOff
+            $delayRva = $br.ReadUInt32()
+            $null = $br.ReadUInt32()
+            if (($impRva -eq 0 -and $delayRva -eq 0) -or $numSec -eq 0 -or $numSec -gt 96) { return $false }
 
             $secTableOff = $peOff + 24 + $optSize
             $secs = New-Object System.Collections.ArrayList
@@ -221,32 +371,59 @@ function Test-ExeImportsDx12([string]$ExePath) {
                 return [int64]-1
             }
 
-            $descOff = & $rvaToOff ([uint64]$impRva)
-            if ($descOff -lt 0) { return $false }
-
-            for ($idx = 0; $idx -lt 512; $idx++) {
-                $cur = $descOff + ($idx * 20)
-                if (($cur + 20) -gt $fs.Length) { break }
-                $fs.Position = $cur
-                $oft = $br.ReadUInt32()
-                $null = $br.ReadUInt32()
-                $null = $br.ReadUInt32()
-                $nameRva = $br.ReadUInt32()
-                $ft = $br.ReadUInt32()
-                if ($oft -eq 0 -and $nameRva -eq 0 -and $ft -eq 0) { break }
-                if ($nameRva -eq 0) { continue }
-                $nameOff = & $rvaToOff ([uint64]$nameRva)
-                if ($nameOff -lt 0 -or $nameOff -ge $fs.Length) { continue }
+            $readAsciiAtRva = {
+                param([uint64]$rva)
+                $nameOff = & $rvaToOff $rva
+                if ($nameOff -lt 0 -or $nameOff -ge $fs.Length) { return "" }
                 $fs.Position = $nameOff
-                $bytes = New-Object System.Collections.Generic.List[byte]
-                for ($b = 0; $b -lt 128 -and $fs.Position -lt $fs.Length; $b++) {
-                    $ch = $br.ReadByte()
-                    if ($ch -eq 0) { break }
-                    $bytes.Add($ch)
+                $buf = $br.ReadBytes(64)
+                if ($null -eq $buf -or $buf.Length -eq 0) { return "" }
+                $z = [Array]::IndexOf($buf, [byte]0)
+                $len = if ($z -ge 0) { $z } else { $buf.Length }
+                if ($len -le 0) { return "" }
+                return [System.Text.Encoding]::ASCII.GetString($buf, 0, $len).ToLowerInvariant()
+            }
+
+            # 1. Check standard PE Import Directory (#1)
+            if ($impRva -ne 0) {
+                $descOff = & $rvaToOff ([uint64]$impRva)
+                if ($descOff -ge 0) {
+                    for ($idx = 0; $idx -lt 512; $idx++) {
+                        $cur = $descOff + ($idx * 20)
+                        if (($cur + 20) -gt $fs.Length) { break }
+                        $fs.Position = $cur
+                        $oft = $br.ReadUInt32()
+                        $null = $br.ReadUInt32()
+                        $null = $br.ReadUInt32()
+                        $nameRva = $br.ReadUInt32()
+                        $ft = $br.ReadUInt32()
+                        if ($oft -eq 0 -and $nameRva -eq 0 -and $ft -eq 0) { break }
+                        if ($nameRva -eq 0) { continue }
+                        $dllName = & $readAsciiAtRva ([uint64]$nameRva)
+                        if ($dllName -eq "d3d12.dll" -or $dllName -eq "dxgi.dll") {
+                            return $true
+                        }
+                    }
                 }
-                $dllName = [System.Text.Encoding]::ASCII.GetString($bytes.ToArray()).ToLowerInvariant()
-                if ($dllName -eq "d3d12.dll" -or $dllName -eq "dxgi.dll") {
-                    return $true
+            }
+
+            # 2. Check PE Delay-Load Import Directory (#13)
+            if ($delayRva -ne 0) {
+                $dOff = & $rvaToOff ([uint64]$delayRva)
+                if ($dOff -ge 0) {
+                    for ($idx = 0; $idx -lt 256; $idx++) {
+                        $cur = $dOff + ($idx * 32)
+                        if (($cur + 32) -gt $fs.Length) { break }
+                        $fs.Position = $cur
+                        $attrs = $br.ReadUInt32()
+                        $nameRva = $br.ReadUInt32()
+                        if ($attrs -eq 0 -and $nameRva -eq 0) { break }
+                        if ($nameRva -eq 0 -or (($attrs -band 1) -eq 0)) { continue }
+                        $dllName = & $readAsciiAtRva ([uint64]$nameRva)
+                        if ($dllName -eq "d3d12.dll" -or $dllName -eq "dxgi.dll") {
+                            return $true
+                        }
+                    }
                 }
             }
             return $false
@@ -267,13 +444,20 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
         if (-not $CandDir -or (-not (Test-Path -LiteralPath $CandDir -PathType Container))) { return }
         try { $norm = (Resolve-Path -LiteralPath $CandDir).Path } catch { return }
         if ($norm.Equals($PickedDir, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return }
         if ($seen.Contains($norm)) { return }
-        $dxExes = @(Get-ChildItem -LiteralPath $norm -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { Test-ExeImportsDx12 $_.FullName })
+        $dxExes = @(Get-ChildItem -LiteralPath $norm -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch '^(menyoo-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper)' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 8 |
+            Where-Object { Test-ExeImportsDx12 $_.FullName })
         if ($dxExes.Count -gt 0) {
             [void]$seen.Add($norm)
+            $shown = @($dxExes | Select-Object -First 3 | ForEach-Object { $_.Name })
+            if ($dxExes.Count -gt 3) { $shown += "+$($dxExes.Count - 3) more" }
             [void]$found.Add([PSCustomObject]@{
                 Dir  = $norm
-                Exes = @($dxExes | ForEach-Object { $_.Name })
+                Exes = $shown
             })
         }
     }
@@ -281,7 +465,7 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
     $scanRootForEngine = {
         param([string]$Root)
         if (-not $Root -or (-not (Test-Path -LiteralPath $Root -PathType Container))) { return }
-        foreach ($sub in @("", "engine", "bin", "bin\x64", "Binaries\Win64", "probes", "target\release", "target\diagfast", "target\diag")) {
+        foreach ($sub in @("", "bin", "bin\x64", "engine", "Binaries\Win64", "app", "runtime", "probes", "target\release", "target\diagfast", "target\diag")) {
             $d = if ($sub) { Join-Path $Root $sub } else { $Root }
             & $checkDir $d
         }
@@ -296,8 +480,23 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
         }
     }
 
-    # 1. Check standard nested engine/build subfolders inside the picked directory.
+    # 1. Check standard nested engine/build subfolders inside the picked directory (e.g. .\bin\*.exe).
     & $scanRootForEngine $PickedDir
+
+    # 1b. If user picked a parent folder one level higher (e.g. Downloads\ or Games\), scan recently modified
+    #     subfolders + their \bin and \engine directories (sorted newest-first so newly unpacked runners match fast!).
+    if ($found.Count -eq 0) {
+        $childDirs = @(Get-ChildItem -LiteralPath $PickedDir -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch '^(\.|menyooStuff|cache|logs|data|saves|screenshots|__pycache__|node_modules|Windows|Program Files)' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 35)
+        foreach ($cd in $childDirs) {
+            & $checkDir $cd.FullName
+            foreach ($sub in @("bin", "bin\x64", "engine", "Binaries\Win64")) {
+                & $checkDir (Join-Path $cd.FullName $sub)
+            }
+        }
+    }
 
     # 2. Check .bat/.cmd launcher scripts in the picked directory for relative/absolute .exe targets.
     foreach ($bat in @(Get-ChildItem -LiteralPath $PickedDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -ieq ".bat" -or $_.Extension -ieq ".cmd" })) {
@@ -369,6 +568,8 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
 function Test-IsMenyooProxyDll([string]$DllPath) {
     if (-not $DllPath -or (-not (Test-Path -LiteralPath $DllPath -PathType Leaf))) { return $false }
     try {
+        $fi = Get-Item -LiteralPath $DllPath -ErrorAction Stop
+        if ($fi.Length -gt 20MB -or $fi.Length -lt 4KB) { return $false }
         $bytes = [System.IO.File]::ReadAllBytes($DllPath)
         $txt = [System.Text.Encoding]::ASCII.GetString($bytes)
         return ($txt.IndexOf("MenyooDX12ProxyMarker", [System.StringComparison]::Ordinal) -ge 0) -or
@@ -404,25 +605,27 @@ function Stage-StuffDir([string]$TargetStuff) {
     if (Test-Path -LiteralPath $pluginsReadmeSrc -PathType Leaf) {
         Copy-Item -LiteralPath $pluginsReadmeSrc -Destination $pluginsReadmeDst -Force
     } elseif (-not (Test-Path -LiteralPath $pluginsReadmeDst -PathType Leaf)) {
-        @"
-MENYOO DX12 - Native Plugins Folder (menyooStuff\plugins\)
-==========================================================
+        @'
+MENYOO DX12 - Plugins & Scripts Quick-Start Guide (menyooStuff\plugins\)
+========================================================================
 
-HOW TO INSTALL PLUGINS:
+OPTION A: ZERO-COMPILE .ms SCRIPTS (30 Seconds -- Notepad Only!)
+- Create `menyooStuff\scripts\my_script.ms` in Notepad (see `demo_stunt_boost.ms`),
+  press Ctrl + F7 in-game to hot-reload, and run from Main Menu -> Scripts & Macros.
+
+OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
 - Drop compiled 64-bit Windows plugin DLLs (*.dll) directly into this folder.
-- Menyoo DX12 loads every *.dll here on startup (when `[plugins] enabled = true`
+- Menyoo DX12 loads every *.dll here on startup (when [plugins] enabled = true
   in menyooStuff\menyooConfig.ini) and exposes their submenus under Main Menu -> Plugins.
 - Use Main Menu -> Plugins -> Reload Plugins to hot-reload updated DLLs live,
   or Unload All Plugins to unload them cleanly. Diagnostics go to menyooStuff\plugins.log.
 - When this folder contains zero *.dll files, the plugin runtime adds 0.00 ms overhead.
-
-HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
-- See `crates/menyoo-plugin-sdk` and `examples/hello-plugin` in the menyoo-dx12 repository
-  (https://github.com/joeplenty/menyoo-dx12):
+- Build the Rust SDK v2 template (`crates/menyoo-plugin-sdk` + `examples/hello-plugin`
+  in https://github.com/joeplenty/menyoo-dx12):
     cargo build --release -p hello-plugin
   Then copy `target\release\hello_plugin.dll` into `menyooStuff\plugins\`.
-- Only load plugin DLLs from authors you trust — native DLLs run in-process.
-"@ | Set-Content -LiteralPath $pluginsReadmeDst -Encoding ASCII
+- Only load plugin DLLs from authors you trust -- native DLLs run in-process.
+'@ | Set-Content -LiteralPath $pluginsReadmeDst -Encoding ASCII
     }
 
     $srcLanguages = @(
@@ -466,9 +669,9 @@ HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
     $srcPreviews = @(
         "$RepoRoot\menyooStuff\Previews",
         "$RepoRoot\assets\Previews"
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
     if ($srcPreviews) {
-        Copy-Item -Path "$srcPreviews\*" -Destination "$TargetStuff\Previews" -Recurse -Force
+        Copy-TreeLiteral $srcPreviews "$TargetStuff\Previews"
     }
 
     $srcCards = @(
@@ -493,8 +696,11 @@ HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
         Write-Host "[Config] Preserved existing config: $cfgDst" -ForegroundColor Yellow
     }
 
-    if (Test-Path -LiteralPath "$RepoRoot\config\rvas.example.json") {
-        Copy-Item -LiteralPath "$RepoRoot\config\rvas.example.json" -Destination "$TargetStuff\rvas.example.json" -Force
+    $exampleRvasPath = "$RepoRoot\config\rvas.example.json"
+    $expectedSchema = 0
+    if (Test-Path -LiteralPath $exampleRvasPath) {
+        Copy-Item -LiteralPath $exampleRvasPath -Destination "$TargetStuff\rvas.example.json" -Force
+        $expectedSchema = Get-RvaSchemaVersion $exampleRvasPath
     }
     $bundledRvas = @(
         "$RepoRoot\menyooStuff\rvas.json",
@@ -502,17 +708,20 @@ HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $rvasDst = "$TargetStuff\rvas.json"
     if ($bundledRvas) {
-        $bundledCount = Get-PopulatedRvaCount $bundledRvas
+        $bundledCount  = Get-PopulatedRvaCount $bundledRvas
+        $bundledSchema = Get-RvaSchemaVersion $bundledRvas
         $needInstallRvas = -not (Test-Path -LiteralPath $rvasDst)
         $isUpgrade = $false
         $existingCount = 0
+        $existingSchema = 0
         if (-not $needInstallRvas) {
-            $existingTxt = Get-Content -LiteralPath $rvasDst -Raw -ErrorAction SilentlyContinue
-            $existingCount = Get-PopulatedRvaCount $rvasDst
+            $existingTxt    = Get-Content -LiteralPath $rvasDst -Raw -ErrorAction SilentlyContinue
+            $existingCount  = Get-PopulatedRvaCount $rvasDst
+            $existingSchema = Get-RvaSchemaVersion $rvasDst
             if (-not $existingTxt -or ($existingTxt -match '"main_tick_callsite"\s*:\s*"?0x0+"?(?=[,\s\}])') -or $existingCount -eq 0) {
                 $needInstallRvas = $true
                 Write-Host "[Schema] Replacing empty template rvas.json with working Release rvas.json..." -ForegroundColor Yellow
-            } elseif ($bundledCount -gt $existingCount) {
+            } elseif (($bundledSchema -gt $existingSchema) -or ($bundledCount -gt $existingCount)) {
                 $needInstallRvas = $true
                 $isUpgrade = $true
                 Copy-Item -LiteralPath $rvasDst -Destination "$rvasDst.bak" -Force
@@ -521,12 +730,19 @@ HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
         if ($needInstallRvas) {
             Copy-Item -LiteralPath $bundledRvas -Destination $rvasDst -Force
             if ($isUpgrade) {
-                Write-Host "[Schema] Upgraded rvas.json ($existingCount -> $bundledCount entries; previous saved to rvas.json.bak)" -ForegroundColor Green
+                Write-Host "[Schema] Upgraded rvas.json (Schema v$existingSchema -> v$bundledSchema, $existingCount -> $bundledCount entries; previous saved to rvas.json.bak)" -ForegroundColor Green
             } else {
-                Write-Host "[Schema] Installed ready-to-use rvas.json ($bundledCount entries): $rvasDst" -ForegroundColor Green
+                Write-Host "[Schema] Installed ready-to-use rvas.json (Schema v$bundledSchema, $bundledCount entries): $rvasDst" -ForegroundColor Green
             }
         } else {
-            Write-Host "[Schema] Preserved existing up-to-date rvas.json ($existingCount entries): $rvasDst" -ForegroundColor Yellow
+            Write-Host "[Schema] Verified existing rvas.json is up-to-date (Schema v$existingSchema, $existingCount entries): $rvasDst" -ForegroundColor Green
+        }
+    }
+    if ((Test-Path -LiteralPath $rvasDst -PathType Leaf) -and $expectedSchema -gt 0) {
+        $finalSchema = Get-RvaSchemaVersion $rvasDst
+        if ($finalSchema -gt 0 -and $finalSchema -lt $expectedSchema) {
+            Write-Host "[Schema] WARNING: $rvasDst is Schema v$finalSchema, but this build expects Schema v$expectedSchema!" -ForegroundColor Yellow
+            Write-Host "         Update rvas.json from the latest Release package so all features work properly." -ForegroundColor Yellow
         }
     }
 
@@ -567,18 +783,105 @@ HOW TO BUILD YOUR OWN PLUGIN (Rust / C-ABI):
     }
 }
 
+function Find-ConflictingDxgiManager([string]$TargetDir) {
+    if (-not $TargetDir -or (-not (Test-Path -LiteralPath $TargetDir -PathType Container))) { return $null }
+    $uwDll = Join-Path $TargetDir "ultrawide\dxgi.dll"
+    $hasUwDll = Test-Path -LiteralPath $uwDll -PathType Leaf
+    $conflictScripts = New-Object System.Collections.ArrayList
+
+    $scanDirs = @($TargetDir)
+    if ((Split-Path -Leaf $TargetDir) -ieq "bin") {
+        $parent = Split-Path -Parent $TargetDir
+        if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) {
+            $scanDirs += $parent
+        }
+    }
+    foreach ($sd in $scanDirs) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Extension -ieq ".ps1" -or $_.Extension -ieq ".cmd" -or $_.Extension -ieq ".bat") -and
+            ($_.Name -notmatch '^(Install|Uninstall)-Menyoo\.(cmd|ps1)$')
+        } | Select-Object -First 20)) {
+            try {
+                if ($f.Length -gt 512KB) { continue }
+                $txt = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
+                if (-not $txt) { continue }
+                if (($txt -match '(?i)ultrawide[/\\]dxgi\.dll') -or
+                    (($txt -match '(?i)dxgi\.dll') -and ($txt -match '(?i)(Remove-Item|Copy-Item|\bdel\b|\berase\b|\bmove\b)') -and ($txt -match '(?i)ultrawide'))) {
+                    [void]$conflictScripts.Add($f.FullName)
+                }
+            } catch {}
+        }
+    }
+
+    if (-not $hasUwDll -and $conflictScripts.Count -eq 0) { return $null }
+    return [PSCustomObject]@{
+        UltrawideDll    = $uwDll
+        HasUltrawideDll = $hasUwDll
+        ConflictScripts = @($conflictScripts)
+    }
+}
+
+function Resolve-ConflictingUltrawideDxgi([string]$TargetDir, [string]$StuffDir, [bool]$AllowPrompt) {
+    $info = Find-ConflictingDxgiManager $TargetDir
+    if ($null -eq $info -or (-not $info.HasUltrawideDll)) { return }
+
+    $uwDll      = $info.UltrawideDll
+    $uwDisabled = "$uwDll.disabled"
+    $chainDst   = Join-Path $TargetDir "dxgi_chain.dll"
+    $chainMark  = Join-Path $StuffDir ".menyoo_chained_from_ultrawide"
+
+    Write-Host ""
+    Write-Host "  [!] CONFLICTING companion 'ultrawide\dxgi.dll' DETECTED!" -ForegroundColor Yellow
+    if ($info.ConflictScripts.Count -gt 0) {
+        $names = @($info.ConflictScripts | ForEach-Object { Split-Path -Leaf $_ }) -join ", "
+        Write-Host "      Local launcher script(s) ($names) delete or overwrite dxgi.dll on every launch" -ForegroundColor Yellow
+    } else {
+        Write-Host "      Many launcher scripts delete or overwrite dxgi.dll on every launch" -ForegroundColor Yellow
+    }
+    Write-Host "      whenever 'ultrawide\dxgi.dll' is present -- which silently prevents Menyoo from loading!" -ForegroundColor Yellow
+    Write-Host ""
+
+    if ($AllowPrompt) {
+        Write-Host "      Choose how to resolve this conflict:" -ForegroundColor Cyan
+        Write-Host "        [1] Chain both mods (Recommended -- moves ultrawide\dxgi.dll -> dxgi_chain.dll" -ForegroundColor Green
+        Write-Host "            so Menyoo chains it AND the launcher stops deleting dxgi.dll)" -ForegroundColor Green
+        Write-Host "        [2] Disable ultrawide\dxgi.dll (renames to ultrawide\dxgi.dll.disabled" -ForegroundColor White
+        Write-Host "            so the launcher stops deleting Menyoo's dxgi.dll)" -ForegroundColor White
+        Write-Host "        [3] Skip (keep as-is -- launcher may delete/overwrite dxgi.dll on launch)" -ForegroundColor DarkGray
+        Write-Host ""
+        $ans = (Read-Host "  Press Enter for [1], or enter 1, 2, or 3").Trim()
+        if (-not $ans -or $ans -eq "1") {
+            if ((Test-Path -LiteralPath $chainDst -PathType Leaf) -and (-not (Test-IsMenyooProxyDll $chainDst))) {
+                Copy-Item -LiteralPath $chainDst -Destination "$chainDst.bak" -Force
+            }
+            Move-Item -LiteralPath $uwDll -Destination $chainDst -Force
+            Set-Content -LiteralPath $chainMark -Value "ultrawide\dxgi.dll" -Encoding ASCII
+            Write-Host "  [Chain] Moved ultrawide\dxgi.dll -> $chainDst (Menyoo will auto-chain it; restored on uninstall)." -ForegroundColor Green
+        } elseif ($ans -eq "2") {
+            Move-Item -LiteralPath $uwDll -Destination $uwDisabled -Force
+            Write-Host "  [Disabled] Renamed ultrawide\dxgi.dll -> ultrawide\dxgi.dll.disabled (restored on uninstall)." -ForegroundColor Green
+        } else {
+            Write-Host "  [Skipped] Left ultrawide\dxgi.dll untouched. If F7 does not load, re-run installer and pick [1] or [2]." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "      Unattended mode (-GameDir): left 'ultrawide\dxgi.dll' untouched." -ForegroundColor Yellow
+        Write-Host "      To prevent the launcher from deleting Menyoo's dxgi.dll on launch, pick one:" -ForegroundColor White
+        Write-Host "        Option 1 (Chain both): Move-Item `"$uwDll`" `"$chainDst`"" -ForegroundColor Cyan
+        Write-Host "        Option 2 (Disable UW): Rename-Item `"$uwDll`" `"dxgi.dll.disabled`"" -ForegroundColor Cyan
+    }
+    Write-Host ""
+}
+
 function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     $Dir = $Dir.Trim().Trim('"')
+    if ($Dir.Length -gt 3) { $Dir = $Dir.TrimEnd('\', '/') }
     if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) {
         throw "Folder not found: '$Dir'"
     }
     $Dir = (Resolve-Path -LiteralPath $Dir).Path
 
-    # Clear Windows Mark-of-the-Web (Zone.Identifier) on downloaded Release binaries so LoadLibrary never blocks dxgi.dll.
-    try {
-        Get-ChildItem -LiteralPath $RepoRoot -Include "dxgi.dll","menyoo-preview.exe","*.ps1","*.cmd" -Recurse -ErrorAction SilentlyContinue |
-            Unblock-File -ErrorAction SilentlyContinue
-    } catch {}
+    # Clear Windows Mark-of-the-Web (Zone.Identifier) on downloaded Release binaries so SmartScreen/LoadLibrary never blocks dxgi.dll.
+    Unblock-MenyooFiles $RepoRoot
 
     # Detect whether the picked folder actually contains a DirectX 12 executable vs a GUI launcher/data folder!
     $hasMsGameCfg = Test-Path -LiteralPath (Join-Path $Dir "MicrosoftGame.Config")
@@ -590,11 +893,17 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
         $companions = @(Find-CompanionDx12EngineDirs $Dir)
         if ($companions.Count -gt 0) {
             Write-Host ""
-            Write-Host "  [!] GUI LAUNCHER / WRAPPER FOLDER DETECTED: '$Dir'" -ForegroundColor Yellow
-            Write-Host "      None of the .exe files here directly import d3d12.dll / dxgi.dll." -ForegroundColor Yellow
-            Write-Host "      Installing dxgi.dll next to a GUI launcher will NOT load inside the game!" -ForegroundColor Yellow
+            if ($exes.Count -eq 0) {
+                Write-Host "  [!] PARENT FOLDER DETECTED: '$Dir'" -ForegroundColor Yellow
+                Write-Host "      No .exe was found directly in this folder -- dxgi.dll MUST go inside the .exe subfolder!" -ForegroundColor Yellow
+                Write-Host "      (For example, if your runner lives inside a '\bin\' subfolder, pick that '\bin\' folder.)" -ForegroundColor Yellow
+            } else {
+                Write-Host "  [!] GUI LAUNCHER / WRAPPER FOLDER DETECTED: '$Dir'" -ForegroundColor Yellow
+                Write-Host "      None of the .exe files here directly import d3d12.dll / dxgi.dll." -ForegroundColor Yellow
+                Write-Host "      Installing dxgi.dll next to a GUI launcher will NOT load inside the game!" -ForegroundColor Yellow
+            }
             Write-Host ""
-            Write-Host "      Found the actual DirectX 12 engine folder(s):" -ForegroundColor Green
+            Write-Host "      Found the actual DirectX 12 engine .exe folder(s):" -ForegroundColor Green
             for ($i = 0; $i -lt $companions.Count; $i++) {
                 $c = $companions[$i]
                 Write-Host ("        [{0}] {1}  ({2})" -f ($i + 1), $c.Dir, ($c.Exes -join ", ")) -ForegroundColor Cyan
@@ -617,10 +926,11 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
                     $Dir = $companions[0].Dir
                 }
             } else {
-                Write-Host "      Tip: Re-run with -GameDir `"$($companions[0].Dir)`" to install into the real DX12 engine folder." -ForegroundColor Yellow
+                Write-Host "      Tip: Re-run with -GameDir `"$($companions[0].Dir)`" to install into the real DX12 engine .exe folder." -ForegroundColor Yellow
             }
             # Refresh checks for the resolved target folder
             $hasMsGameCfg = Test-Path -LiteralPath (Join-Path $Dir "MicrosoftGame.Config")
+            $hasD3D12Core = (Test-Path -LiteralPath (Join-Path $Dir "D3D12\D3D12Core.dll")) -or (Test-Path -LiteralPath (Join-Path $Dir "D3D12Core.dll"))
             $exes = @(Get-ChildItem -LiteralPath $Dir -Filter "*.exe" -File -ErrorAction SilentlyContinue)
             $dx12Exes = @($exes | Where-Object { Test-ExeImportsDx12 $_.FullName })
         }
@@ -635,7 +945,21 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     } elseif ($exes.Count -eq 0) {
         Write-Host ""
         Write-Host "  [!] WARNING: No .exe found in '$Dir'!" -ForegroundColor Yellow
-        Write-Host "      dxgi.dll MUST sit in the EXACT folder as your game or runner .exe." -ForegroundColor Yellow
+        Write-Host "      You likely picked a parent folder instead of the folder containing your .exe." -ForegroundColor Yellow
+        Write-Host "      dxgi.dll MUST sit in the EXACT folder as your game or runner .exe (for example, '...\bin\')." -ForegroundColor Yellow
+        $nestedExes = @(Get-ChildItem -LiteralPath $Dir -Directory -ErrorAction SilentlyContinue | Select-Object -First 25 | ForEach-Object {
+            Get-ChildItem -LiteralPath $_.FullName -Filter "*.exe" -File -ErrorAction SilentlyContinue
+            $binSub = Join-Path $_.FullName "bin"
+            if (Test-Path -LiteralPath $binSub -PathType Container) {
+                Get-ChildItem -LiteralPath $binSub -Filter "*.exe" -File -ErrorAction SilentlyContinue
+            }
+        } | Select-Object -First 5)
+        if ($nestedExes.Count -gt 0) {
+            Write-Host "      Hint -- found .exe file(s) inside nearby subfolder(s):" -ForegroundColor Cyan
+            foreach ($ne in $nestedExes) {
+                Write-Host ("        -> {0}  ({1})" -f $ne.DirectoryName, $ne.Name) -ForegroundColor White
+            }
+        }
         Write-Host ""
     } elseif ($dx12Exes.Count -eq 0 -and (-not $hasD3D12Core)) {
         Write-Host ""
@@ -669,12 +993,19 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
         }
     }
 
-    Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
+    Copy-ProxyDllSafe $srcDll $dstDll $Dir
     try { Unblock-File -LiteralPath $dstDll -ErrorAction SilentlyContinue } catch {}
     $stuff = Join-Path $Dir "menyooStuff"
     Stage-StuffDir $stuff
     Set-Content -LiteralPath $marker -Value "menyoo-dx12-proxy" -Encoding ASCII
     Register-InstalledMenyooDir $Dir
+    Resolve-ConflictingUltrawideDxgi $Dir $stuff $AllowRedirect
+    try {
+        if (Test-Path -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -PathType Leaf) {
+            Unblock-File -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -ErrorAction SilentlyContinue
+        }
+        Unblock-MenyooFiles $stuff
+    } catch {}
 
     # Drop a 1-click uninstaller right into the target folder.
     $uninst = Join-Path $Dir "Uninstall-Menyoo.cmd"
@@ -687,6 +1018,17 @@ if exist "%~dp0dxgi.dll.bak" (
     ren "%~dp0dxgi.dll.bak" "dxgi.dll"
     echo Restored previous dxgi.dll from backup.
 )
+if exist "%~dp0menyooStuff\.menyoo_chained_from_ultrawide" (
+    if exist "%~dp0dxgi_chain.dll" if not exist "%~dp0ultrawide\dxgi.dll" (
+        if not exist "%~dp0ultrawide" mkdir "%~dp0ultrawide"
+        move /y "%~dp0dxgi_chain.dll" "%~dp0ultrawide\dxgi.dll" >nul
+        echo Restored ultrawide\dxgi.dll from dxgi_chain.dll.
+    )
+)
+if exist "%~dp0ultrawide\dxgi.dll.disabled" if not exist "%~dp0ultrawide\dxgi.dll" (
+    ren "%~dp0ultrawide\dxgi.dll.disabled" "dxgi.dll"
+    echo Restored ultrawide\dxgi.dll from disabled state.
+)
 if exist "%~dp0menyooStuff" rmdir /s /q "%~dp0menyooStuff"
 echo Done! Menyoo DX12 removed cleanly (your game files and saves were not touched).
 pause
@@ -698,15 +1040,37 @@ del /f /q "%~f0" >nul 2>&1
     Write-Host "  Game / Runner folder : $Dir" -ForegroundColor White
     Write-Host "  Proxy DLL            : $dstDll" -ForegroundColor White
     Write-Host "  Config & Previews    : $stuff" -ForegroundColor White
+    Write-Host "  Log (after launch)   : $stuff\menyoo_proxy.log" -ForegroundColor White
+    if (Test-Path -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -PathType Leaf) {
+        Write-Host "  Chained DXGI Mod     : $(Join-Path $Dir 'dxgi_chain.dll') (auto-chained)" -ForegroundColor Green
+    }
+    $installedRvasPath = "$stuff\rvas.json"
+    $instSchema = Get-RvaSchemaVersion $installedRvasPath
+    $instRvas   = Get-PopulatedRvaCount $installedRvasPath
+    $expSchema  = Get-RvaSchemaVersion "$RepoRoot\config\rvas.example.json"
+    if (Test-Path -LiteralPath $installedRvasPath -PathType Leaf) {
+        $schemaTag  = if ($instRvas -eq 0) { "EMPTY TEMPLATE (0 active entries -- live cheats disabled!)" } elseif ($expSchema -gt 0 -and $instSchema -lt $expSchema) { "v$instSchema ($instRvas entries -- WARNING: build expects v$expSchema!)" } elseif ($instSchema -gt 0) { "v$instSchema ($instRvas entries -- OK)" } else { "$instRvas entries" }
+        $schemaClr  = if ($instRvas -eq 0 -or ($expSchema -gt 0 -and $instSchema -lt $expSchema)) { "Yellow" } else { "Green" }
+        Write-Host "  RVA Schema           : $schemaTag" -ForegroundColor $schemaClr
+    } else {
+        Write-Host "  RVA Schema           : MISSING (live trainer cheats disabled!)" -ForegroundColor Yellow
+    }
     Write-Host "  Uninstaller          : $uninst" -ForegroundColor DarkGray
     Write-Host ""
+    if ($instRvas -eq 0) {
+        Write-Host "  [!] WARNING: '$installedRvasPath' is missing or has 0 active RVAs!" -ForegroundColor Yellow
+        Write-Host "      The F7 overlay UI will still open, but live trainer cheats cannot attach without a populated rvas.json." -ForegroundColor Yellow
+        Write-Host "      FIX: Download the prebuilt 'Menyoo-DX12-v*-Windows-x64.zip' from GitHub Releases" -ForegroundColor Cyan
+        Write-Host "           (NOT GitHub's 'Source code (zip)'!) and unzip the FULL folder before running Install-Menyoo.cmd." -ForegroundColor Cyan
+        Write-Host ""
+    }
     Write-Host "  NEXT STEPS:" -ForegroundColor Green
-    if (Test-Path -LiteralPath "$stuff\rvas.json") {
+    if ($instRvas -gt 0) {
         Write-Host "   1. Launch your game normally." -ForegroundColor White
         Write-Host "   2. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
     } else {
-        Write-Host "   1. (Optional for live trainer cheats) Put your rvas.json inside:" -ForegroundColor White
-        Write-Host "      $stuff\rvas.json" -ForegroundColor Yellow
+        Write-Host "   1. Put a populated rvas.json (from the prebuilt Release .zip) inside:" -ForegroundColor White
+        Write-Host "      $installedRvasPath" -ForegroundColor Yellow
         Write-Host "   2. Launch your game normally." -ForegroundColor White
         Write-Host "   3. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
     }
@@ -888,6 +1252,21 @@ function Uninstall-FromGameFolder([string]$Dir) {
             Write-Host "[Uninstall] Restored previous third-party dxgi.dll from backup." -ForegroundColor Yellow
         }
     }
+    $chainMark  = Join-Path $stuff ".menyoo_chained_from_ultrawide"
+    $chainDll   = Join-Path $Dir "dxgi_chain.dll"
+    $uwDir      = Join-Path $Dir "ultrawide"
+    $uwDll      = Join-Path $uwDir "dxgi.dll"
+    $uwDisabled = "$uwDll.disabled"
+    if ((Test-Path -LiteralPath $chainMark -PathType Leaf) -and (Test-Path -LiteralPath $chainDll -PathType Leaf) -and (-not (Test-Path -LiteralPath $uwDll -PathType Leaf))) {
+        if (-not (Test-Path -LiteralPath $uwDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $uwDir -Force | Out-Null
+        }
+        Move-Item -LiteralPath $chainDll -Destination $uwDll -Force
+        Write-Host "[Uninstall] Restored ultrawide\dxgi.dll from dxgi_chain.dll." -ForegroundColor Yellow
+    } elseif ((Test-Path -LiteralPath $uwDisabled -PathType Leaf) -and (-not (Test-Path -LiteralPath $uwDll -PathType Leaf))) {
+        Move-Item -LiteralPath $uwDisabled -Destination $uwDll -Force
+        Write-Host "[Uninstall] Restored ultrawide\dxgi.dll from disabled state." -ForegroundColor Yellow
+    }
     if (Test-Path -LiteralPath $stuff -PathType Container) {
         Remove-Item -LiteralPath $stuff -Recurse -Force
         Write-Host "[Uninstall] Removed $stuff" -ForegroundColor Green
@@ -899,6 +1278,9 @@ function Uninstall-FromGameFolder([string]$Dir) {
         $removedAny = $true
     }
     Unregister-InstalledMenyooDir $Dir
+    if (Test-CoopFirewallRuleExists) {
+        Invoke-CoopFirewallRule -Remove
+    }
     if ($removedAny) {
         Write-Host "[Uninstall] Cleanly removed Menyoo DX12 from $Dir (game files and saves untouched)." -ForegroundColor Cyan
     } else {
@@ -940,7 +1322,138 @@ function Invoke-InteractiveUninstall {
     Uninstall-FromGameFolder $picked
 }
 
+function Find-AutoDetectedDx12Targets {
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $results = New-Object System.Collections.ArrayList
+
+    $tryCandidate = {
+        param([string]$CandDir, [bool]$IsUpgradeHint = $false)
+        if (-not $CandDir -or (-not (Test-Path -LiteralPath $CandDir -PathType Container))) { return }
+        try { $norm = (Resolve-Path -LiteralPath $CandDir).Path } catch { return }
+        if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if ($norm.StartsWith("$RepoRoot\", [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if ($seen.Contains($norm)) { return }
+        $dxExes = @(Get-ChildItem -LiteralPath $norm -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch '^(menyoo-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper)' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 6 |
+            Where-Object { Test-ExeImportsDx12 $_.FullName })
+        if ($dxExes.Count -gt 0) {
+            [void]$seen.Add($norm)
+            $installed = $IsUpgradeHint -or (Test-HasMenyooInstall $norm)
+            $shown = @($dxExes | Select-Object -First 3 | ForEach-Object { $_.Name })
+            if ($dxExes.Count -gt 3) { $shown += "+$($dxExes.Count - 3) more" }
+            [void]$results.Add([PSCustomObject]@{
+                Dir       = $norm
+                Exes      = $shown
+                Installed = $installed
+            })
+        }
+    }
+
+    $scanShallowRoot = {
+        param([string]$Root)
+        if (-not $Root -or (-not (Test-Path -LiteralPath $Root -PathType Container))) { return }
+        & $tryCandidate $Root $false
+        foreach ($sub in @("bin", "bin\x64", "engine", "Binaries\Win64")) {
+            & $tryCandidate (Join-Path $Root $sub) $false
+        }
+        $kids = @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch '^(\.|Menyoo-DX12|menyoo-dx12|menyooStuff|Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|node_modules|probes|scratch|target|dist)' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 25)
+        foreach ($k in $kids) {
+            & $tryCandidate $k.FullName $false
+            foreach ($sub in @("bin", "bin\x64", "engine", "Binaries\Win64")) {
+                & $tryCandidate (Join-Path $k.FullName $sub) $false
+            }
+        }
+    }
+
+    # 1. Previously installed Menyoo DX12 folders first (instant 1-key upgrade!).
+    foreach ($prev in @(Find-InstalledMenyooDirs)) {
+        & $tryCandidate $prev $true
+    }
+
+    # 2. Sibling folders next to the unzipped Release package (many users unzip inside Downloads\ or Games\).
+    $repoParent = Split-Path -Parent $RepoRoot
+    if ($repoParent -and (Test-Path -LiteralPath $repoParent -PathType Container)) {
+        & $scanShallowRoot $repoParent
+    }
+
+    # 3. Standard user Downloads and Desktop folders (1-level folders + their \bin and \engine subfolders).
+    if ($env:USERPROFILE) {
+        foreach ($uSub in @("Downloads", "Desktop")) {
+            $uDir = Join-Path $env:USERPROFILE $uSub
+            if (Test-Path -LiteralPath $uDir -PathType Container) {
+                & $scanShallowRoot $uDir
+            }
+        }
+    }
+
+    # 4. Companion engine folders configured under %LOCALAPPDATA% / %APPDATA%.
+    if ($env:LOCALAPPDATA -and (Test-Path -LiteralPath $env:LOCALAPPDATA -PathType Container)) {
+        foreach ($appDir in @(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch '^(Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|MenyooDX12)' } |
+            Select-Object -First 40)) {
+            foreach ($sub in @("", "bin", "engine", "app")) {
+                $d = if ($sub) { Join-Path $appDir.FullName $sub } else { $appDir.FullName }
+                & $tryCandidate $d $false
+            }
+        }
+    }
+
+    return @($results | Select-Object -First 12)
+}
+
+function Invoke-InteractiveInstall {
+    Write-Host "  Scanning for DirectX 12 game / runner .exe folders..." -ForegroundColor Cyan
+    $targets = @(Find-AutoDetectedDx12Targets)
+    $picked = ""
+    if ($targets.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  Auto-detected DirectX 12 game / runner folder(s):" -ForegroundColor Green
+        for ($i = 0; $i -lt $targets.Count; $i++) {
+            $t = $targets[$i]
+            $badge = if ($t.Installed) { " [Existing Install - Upgrade]" } else { "" }
+            Write-Host ("   [{0}] {1}  ({2}){3}" -f ($i + 1), $t.Dir, ($t.Exes -join ", "), $badge) -ForegroundColor White
+        }
+        Write-Host "   [B] Browse / pick a different folder" -ForegroundColor Cyan
+        Write-Host ""
+        $ans = (Read-Host "  Press Enter for [1], enter a number, or [B]rowse").Trim()
+        if (-not $ans) {
+            $picked = $targets[0].Dir
+        } elseif ($ans -match '^\d+$') {
+            $idx = [int]$ans - 1
+            if ($idx -ge 0 -and $idx -lt $targets.Count) {
+                $picked = $targets[$idx].Dir
+            }
+        }
+    }
+    if (-not $picked) {
+        Write-Host ""
+        Write-Host "  Pick the EXACT folder containing your game or runner .exe" -ForegroundColor Cyan
+        Write-Host "  (Tip: if your runner's .exe lives inside a '\bin\' subfolder, pick that '\bin\' folder --" -ForegroundColor DarkGray
+        Write-Host "        or pick the parent folder and the installer will auto-redirect into '\bin\'!)" -ForegroundColor DarkGray
+        $picked = Pick-FolderDialog "Select the EXACT folder containing your DirectX 12 game or runner .exe (e.g. ...\bin\)"
+        if (-not $picked) {
+            $picked = Read-Host "  Paste the folder path containing your .exe"
+        }
+    }
+    Install-IntoGameFolder $picked $true
+}
+
 Show-Banner
+
+if ($AllowCoopFirewall) {
+    Invoke-CoopFirewallRule
+    exit 0
+}
+
+if ($RemoveCoopFirewall) {
+    Invoke-CoopFirewallRule -Remove
+    exit 0
+}
 
 if ($Uninstall) {
     if ($GameDir) {
@@ -956,16 +1469,12 @@ if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $Launch
     Write-Host "   [1] Install into ANY DirectX 12 game or runner (drop-in dxgi.dll)" -ForegroundColor Green
     Write-Host "   [2] Launch Standalone Desktop Preview (test UI without a game)" -ForegroundColor Cyan
     Write-Host "   [3] Uninstall Menyoo DX12 (auto-detect or pick folder)" -ForegroundColor Yellow
+    Write-Host "   [4] Allow Co-Op UDP Ports (7788 & 27016) in Windows Firewall [Optional]" -ForegroundColor Magenta
     Write-Host ""
-    $choice = Read-Host "  Enter 1, 2, or 3"
+    $choice = Read-Host "  Enter 1, 2, 3, or 4"
     switch ($choice.Trim()) {
         "1" {
-            Write-Host "  Pick the folder that contains your game or runner .exe..." -ForegroundColor Cyan
-            $picked = Pick-FolderDialog "Select the folder containing your DirectX 12 game or runner .exe"
-            if (-not $picked) {
-                $picked = Read-Host "  Paste the folder path containing your .exe"
-            }
-            Install-IntoGameFolder $picked $true
+            Invoke-InteractiveInstall
             exit 0
         }
         "2" {
@@ -973,6 +1482,10 @@ if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $Launch
         }
         "3" {
             Invoke-InteractiveUninstall
+            exit 0
+        }
+        { $_ -eq "4" -or $_ -eq "5" } {
+            Invoke-CoopFirewallRule
             exit 0
         }
         default {

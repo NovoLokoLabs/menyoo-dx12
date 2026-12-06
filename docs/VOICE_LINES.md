@@ -5,6 +5,13 @@ styles can select from a catalogue of the current character's own ambient voice
 contexts. Animals keep their existing vocalization path. The game's ordinary
 greet/provoke interactions and mission conversations are not replaced.
 
+With v3.1.3, upstream owns the single R3 toggle, edge detection and cooldown.
+Human R3/manual random speech routes through this catalogue; the old second
+shortcut has been removed so a press cannot request two overlapping lines.
+Stock human characters also use their own catalogue where available. Animal
+R3 calls remain upstream's non-repeating animal selector. The upstream R3
+toggle controls this path and R3 is inactive while the menu is open.
+
 Prefer complete takes up to 5 seconds. With at least four short contexts for the
 requested style, longer contexts are excluded. With fewer short choices, complete
 contexts up to 12 seconds are allowed, while short choices remain preferred and

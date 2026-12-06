@@ -175,6 +175,7 @@ pub fn register_private_fonts(stuff_dir: &std::path::Path) -> usize {
 
 const MAX_MEASURE_CACHE: usize = 1024;
 const MAX_GLYPH_CACHE: usize = 256;
+const MAX_FONT_CACHE: usize = 64;
 
 #[inline]
 fn fnv1a_text_key(style: u8, px_h: i32, bold: bool, outline_rad: i32, text: &str) -> u64 {
@@ -246,10 +247,12 @@ unsafe impl Send for TextRasterizer {}
 
 impl Drop for TextRasterizer {
     fn drop(&mut self) {
-        // SAFETY: freeing GDI resources owned by this struct.
+        // SAFETY: freeing GDI resources owned by this struct (always unselect before DeleteObject).
         unsafe {
             for (_, f) in self.fonts.drain() {
-                let _ = DeleteObject(f.into());
+                if !f.is_invalid() {
+                    let _ = DeleteObject(f.into());
+                }
             }
             if !self.hdc.is_invalid() {
                 if !self.old_bmp.is_invalid() {
@@ -259,6 +262,8 @@ impl Drop for TextRasterizer {
                     let _ = DeleteObject(self.hbmp.into());
                 }
                 let _ = DeleteDC(self.hdc);
+            } else if !self.hbmp.is_invalid() {
+                let _ = DeleteObject(self.hbmp.into());
             }
         }
     }
@@ -356,6 +361,17 @@ impl TextRasterizer {
         if let Some(&f) = self.fonts.get(&key) {
             return f;
         }
+        // Keep GDI HFONT handles strictly bounded across arbitrary font/scale/theme sweeps.
+        if self.fonts.len() >= MAX_FONT_CACHE {
+            for (_, old_f) in self.fonts.drain() {
+                if !old_f.is_invalid() {
+                    // SAFETY: no font in `self.fonts` remains selected in `self.hdc` between calls.
+                    unsafe {
+                        let _ = DeleteObject(old_f.into());
+                    }
+                }
+            }
+        }
         let chain = face_chain(style, bold);
         let mut chosen = HFONT::default();
         for (i, choice) in chain.iter().enumerate() {
@@ -365,12 +381,16 @@ impl TextRasterizer {
                 chosen = hfont;
                 break;
             }
-            // SAFETY: discarding a font we just created and never selected for drawing.
-            unsafe {
-                let _ = DeleteObject(hfont.into());
+            if !hfont.is_invalid() {
+                // SAFETY: discarding a font we just created and never selected for drawing.
+                unsafe {
+                    let _ = DeleteObject(hfont.into());
+                }
             }
         }
-        self.fonts.insert(key, chosen);
+        if !chosen.is_invalid() {
+            self.fonts.insert(key, chosen);
+        }
         chosen
     }
 
@@ -413,7 +433,11 @@ impl TextRasterizer {
         }
 
         let f = self.font(style, px_h, bold);
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let wide: Vec<u16> = if matches!(style, MenuFont::Caps) {
+            text.to_uppercase().encode_utf16().collect()
+        } else {
+            text.encode_utf16().collect()
+        };
         let mut sz = SIZE::default();
         // SAFETY: measuring text into stack `SIZE` using our private memory DC.
         unsafe {
@@ -551,7 +575,7 @@ impl TextRasterizer {
         {
             self.glyph_cache_misses += 1;
         }
-        let pad = outline.map_or(2, |(_, r)| r + 2);
+        let pad = outline_rad + 2;
         let f = self.font(style, px_h, bold);
         let display: String = if matches!(style, MenuFont::Caps) {
             text.to_uppercase()
@@ -2132,7 +2156,8 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::SavedOutfits
             | SubmenuId::WardrobePartTransfer
             | SubmenuId::WardrobeItemsBrowser
-            | SubmenuId::TattooStudio => MenuIcon::Wardrobe,
+            | SubmenuId::TattooStudio
+            | SubmenuId::VipNightlifeHub => MenuIcon::Wardrobe,
             SubmenuId::PlayerAnimations | SubmenuId::AnimationPlayer => MenuIcon::Anims,
             SubmenuId::SurvivalCores
             | SubmenuId::BodyProfiles
@@ -2982,7 +3007,7 @@ impl MenyooRenderer {
             // title length, thin black `SET_TEXT_OUTLINE()` when the title colour is white.
             // Sizes are in Impact units; real Pricedown is scaled up to the same cap height.
             let title_chars = title.chars().count();
-            let title_px = if title_chars < 15 {
+            let mut title_px = if title_chars < 15 {
                 41
             } else if title_chars < 19 {
                 34
@@ -2991,7 +3016,30 @@ impl MenyooRenderer {
             } else {
                 23
             };
-            let (tw, th) = self.text.measure(&title, cfg.font_title, title_px, true);
+            let max_title_w = menu_w - 20;
+            let (mut tw, mut th) = self.text.measure(&title, cfg.font_title, title_px, true);
+            while tw > max_title_w && title_px > 16 {
+                title_px -= 2;
+                let (nw, nh) = self.text.measure(&title, cfg.font_title, title_px, true);
+                tw = nw;
+                th = nh;
+            }
+            let title_shown = if tw > max_title_w {
+                let fitted = fit_text_ellipsis(
+                    &mut self.text,
+                    &title,
+                    cfg.font_title,
+                    title_px,
+                    true,
+                    max_title_w,
+                );
+                let (nw, nh) = self.text.measure(&fitted, cfg.font_title, title_px, true);
+                tw = nw;
+                th = nh;
+                fitted
+            } else {
+                title.into_owned()
+            };
             let tx = if cfg.centre_title {
                 menu_x + (menu_w - tw) / 2
             } else {
@@ -3006,7 +3054,7 @@ impl MenyooRenderer {
             };
             self.text.draw(
                 &mut self.canvas,
-                &title,
+                &title_shown,
                 tx,
                 ty,
                 cfg.font_title,
@@ -3058,14 +3106,31 @@ impl MenyooRenderer {
             if item.is_break {
                 // Exact `AddBreak` (`Menu.cpp` lines 1407-1445): HouseScript italic, no heavy outline.
                 let brk_lbl = crate::i18n::tr(&item.label);
+                let max_brk_w = (menu_w - 20).max(60);
                 let mut brk_px = 21i32;
                 let (mut bw, mut bh) = self.text.measure(&brk_lbl, cfg.font_breaks, brk_px, false);
-                while bw > menu_w - 16 && brk_px > 14 {
+                while bw > max_brk_w && brk_px > 14 {
                     brk_px -= 1;
                     let (nw, nh) = self.text.measure(&brk_lbl, cfg.font_breaks, brk_px, false);
                     bw = nw;
                     bh = nh;
                 }
+                let brk_shown = if bw > max_brk_w {
+                    let fitted = fit_text_ellipsis(
+                        &mut self.text,
+                        &brk_lbl,
+                        cfg.font_breaks,
+                        brk_px,
+                        false,
+                        max_brk_w,
+                    );
+                    let (nw, nh) = self.text.measure(&fitted, cfg.font_breaks, brk_px, false);
+                    bw = nw;
+                    bh = nh;
+                    fitted
+                } else {
+                    brk_lbl.into_owned()
+                };
                 let bx = if cfg.centre_breaks {
                     menu_x + (menu_w - bw) / 2
                 } else {
@@ -3073,7 +3138,7 @@ impl MenyooRenderer {
                 };
                 self.text.draw(
                     &mut self.canvas,
-                    &brk_lbl,
+                    &brk_shown,
                     bx,
                     ry + (row_h - bh) / 2,
                     cfg.font_breaks,
@@ -3579,13 +3644,30 @@ impl MenyooRenderer {
         } else {
             23
         };
+        let max_title_w = menu_w - 30;
         let (mut tw, mut th) = self.text.measure(&title, cfg.font_title, title_px, true);
-        while tw > menu_w - 30 && title_px > 18 {
+        while tw > max_title_w && title_px > 18 {
             title_px -= 2;
             let (nw, nh) = self.text.measure(&title, cfg.font_title, title_px, true);
             tw = nw;
             th = nh;
         }
+        let title_shown = if tw > max_title_w {
+            let fitted = fit_text_ellipsis(
+                &mut self.text,
+                &title,
+                cfg.font_title,
+                title_px,
+                true,
+                max_title_w,
+            );
+            let (nw, nh) = self.text.measure(&fitted, cfg.font_title, title_px, true);
+            tw = nw;
+            th = nh;
+            fitted
+        } else {
+            title.into_owned()
+        };
         let tx = if cfg.centre_title {
             menu_x + (menu_w - tw) / 2
         } else {
@@ -3603,7 +3685,7 @@ impl MenyooRenderer {
         };
         self.text.draw(
             &mut self.canvas,
-            &title,
+            &title_shown,
             tx,
             ty,
             cfg.font_title,
@@ -3613,7 +3695,15 @@ impl MenyooRenderer {
             title_outline,
         );
         if let Some(sub_raw) = shop_sub_badge {
-            let sub_lbl = crate::i18n::tr(sub_raw);
+            let sub_tr = crate::i18n::tr(sub_raw);
+            let sub_lbl = fit_text_ellipsis(
+                &mut self.text,
+                &sub_tr,
+                MenuFont::Arial,
+                11,
+                true,
+                (menu_w - 44).max(80),
+            );
             let (sw, sh) = self.text.measure(&sub_lbl, MenuFont::Arial, 11, true);
             let pill_w = sw + 18;
             let pill_h = (sh + 4).max(16);
@@ -3654,21 +3744,50 @@ impl MenyooRenderer {
             let is_sel = idx == state.current_op && !item.is_break;
 
             if item.is_break {
-                let clean_lbl = item.label.trim().trim_matches('-').trim();
-                let raw_show = if clean_lbl.is_empty() {
-                    item.label.trim()
+                // Translate full `"---Section---"` key first (matching language packs!), then strip dashes;
+                // fall back to translating the dash-stripped string if only the bare label exists.
+                let full_tr = crate::i18n::tr(&item.label);
+                let show_raw = if full_tr.as_ref() != item.label.as_str() {
+                    let stripped = full_tr.trim().trim_matches('-').trim();
+                    if stripped.is_empty() {
+                        full_tr.trim().to_owned()
+                    } else {
+                        stripped.to_owned()
+                    }
                 } else {
-                    clean_lbl
+                    let clean_lbl = item.label.trim().trim_matches('-').trim();
+                    let raw_key = if clean_lbl.is_empty() {
+                        item.label.trim()
+                    } else {
+                        clean_lbl
+                    };
+                    crate::i18n::tr(raw_key).into_owned()
                 };
-                let show = crate::i18n::tr(raw_show);
+                let max_brk_w = (menu_w - 44).max(80);
                 let mut brk_px = 12i32;
-                let (mut bw, mut bh) = self.text.measure(&show, MenuFont::Caps, brk_px, true);
-                while bw > menu_w - 56 && brk_px > 10 {
+                let (mut bw, mut bh) = self.text.measure(&show_raw, MenuFont::Caps, brk_px, true);
+                while bw > max_brk_w && brk_px > 10 {
                     brk_px -= 1;
-                    let (nw, nh) = self.text.measure(&show, MenuFont::Caps, brk_px, true);
+                    let (nw, nh) = self.text.measure(&show_raw, MenuFont::Caps, brk_px, true);
                     bw = nw;
                     bh = nh;
                 }
+                let show = if bw > max_brk_w {
+                    let fitted = fit_text_ellipsis(
+                        &mut self.text,
+                        &show_raw,
+                        MenuFont::Caps,
+                        brk_px,
+                        true,
+                        max_brk_w,
+                    );
+                    let (nw, nh) = self.text.measure(&fitted, MenuFont::Caps, brk_px, true);
+                    bw = nw;
+                    bh = nh;
+                    fitted
+                } else {
+                    show_raw
+                };
                 let bx = if cfg.centre_breaks {
                     menu_x + (menu_w - bw) / 2
                 } else {
@@ -5799,7 +5918,8 @@ fn compute_toast_header_layout(
     }
 }
 
-/// Truncates `text` cleanly on UTF-8 char boundaries with `"..."` if wider than `max_w`.
+/// Truncates `text` cleanly on UTF-8 char boundaries with `"..."` if wider than `max_w`
+/// using O(log N) binary search over char count to minimize GDI measure calls.
 fn fit_text_ellipsis(
     text_rast: &mut TextRasterizer,
     text: &str,
@@ -5814,20 +5934,27 @@ fn fit_text_ellipsis(
     if text_rast.measure(text, style, px_h, bold).0 <= max_w {
         return text.to_owned();
     }
-    let mut out: String = text.chars().collect();
-    while !out.is_empty() {
-        out.pop();
-        let trimmed = out.trim_end();
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = String::new();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let prefix: String = chars[..mid].iter().collect();
+        let trimmed = prefix.trim_end();
         let candidate = if trimmed.is_empty() {
             "...".to_owned()
         } else {
             format!("{trimmed}...")
         };
         if text_rast.measure(&candidate, style, px_h, bold).0 <= max_w {
-            return candidate;
+            best = candidate;
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
     }
-    String::new()
+    best
 }
 
 /// Word-wraps `text` into at most 2 clean lines fitting within `max_w` pixels.
@@ -6415,6 +6542,13 @@ mod tests {
             ),
             Some(MenuIcon::Players)
         );
+        assert_eq!(
+            detect_menu_icon(
+                &mk_sub("VIP Nightlife & Party Hub", SubmenuId::VipNightlifeHub),
+                SubmenuId::MainMenu
+            ),
+            Some(MenuIcon::Wardrobe)
+        );
 
         // Verify starter language packs load and render accented UTF-8 cleanly in Modern + Classic UI.
         let repo_cfg = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config");
@@ -6433,5 +6567,57 @@ mod tests {
             assert!(renderer.canvas.pixels.iter().any(|&p| p != 0));
             assert!(crate::i18n::set_language("en"));
         }
+    }
+
+    #[test]
+    fn v313_gdi_handle_leak_bound_and_caps_break_clipping_audit() {
+        use windows::Win32::System::Threading::{
+            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+
+        // 1. Measure exact process GDI object count before creating and exercising TextRasterizer
+        //    across >120 distinct font sizes/styles (exceeding MAX_FONT_CACHE = 64) and after Drop.
+        let before = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        {
+            let mut rast = TextRasterizer::new();
+            let mut canvas = Canvas::new();
+            for sz in 10..=90 {
+                let _ = rast.measure("Sample Menu Label", MenuFont::Arial, sz, sz % 2 == 0);
+                let _ = rast.draw(
+                    &mut canvas,
+                    "Sample",
+                    10,
+                    10,
+                    MenuFont::Caps,
+                    sz,
+                    true,
+                    Rgba::new(255, 255, 255, 255),
+                    None,
+                );
+                assert!(
+                    rast.fonts.len() <= MAX_FONT_CACHE,
+                    "font cache exceeded cap: {}",
+                    rast.fonts.len()
+                );
+            }
+            // MenuFont::Caps must measure identically to its uppercase draw text!
+            let lower_w = rast.measure("appearance wardrobe", MenuFont::Caps, 12, true).0;
+            let upper_w = rast.measure("APPEARANCE WARDROBE", MenuFont::Caps, 12, true).0;
+            assert_eq!(lower_w, upper_w, "MenuFont::Caps measure must match uppercase draw width");
+
+            // Binary-search fit_text_ellipsis must strictly respect max_w even on accented UTF-8!
+            let long_pt = "Alternar Texturas do Traje (Corrigir Escuro) — Extra Long Overflow Test";
+            let fitted = fit_text_ellipsis(&mut rast, long_pt, MenuFont::Arial, 17, false, 180);
+            assert!(fitted.ends_with("..."), "expected ellipsis on clipped text: {fitted}");
+            assert!(
+                rast.measure(&fitted, MenuFont::Arial, 17, false).0 <= 180,
+                "fitted text exceeded max_w=180"
+            );
+        }
+        let after = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        assert_eq!(
+            after, before,
+            "GDI handle leak detected: before={before} after={after}"
+        );
     }
 }
