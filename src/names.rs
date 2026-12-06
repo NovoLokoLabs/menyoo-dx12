@@ -224,6 +224,8 @@ fn global_table() -> &'static RwLock<NameTable> {
 /// preferring the first candidate containing at least one non-zero entry.
 /// Returns the total number of loaded entries (`peds + vehicles + weapons + outfits`).
 pub fn reload(dir: &Path) -> usize {
+    #[cfg(test)]
+    let _parallel_test_guard = acquire_names_lock_if_not_held();
     let mut candidates: Vec<PathBuf> = vec![dir.join("names.json")];
     if let Some(parent) = dir.parent() {
         candidates.push(parent.join("names.json"));
@@ -237,8 +239,16 @@ pub fn reload(dir: &Path) -> usize {
         candidates.push(exe_dir.join("names.json"));
     }
 
+    const MAX_NAMES_JSON_BYTES: u64 = 16 * 1024 * 1024;
     let mut chosen = NameTable::default();
     for cand in candidates {
+        if cand
+            .metadata()
+            .map(|m| m.len() > MAX_NAMES_JSON_BYTES)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if let Ok(text) = std::fs::read_to_string(&cand) {
             let parsed = NameTable::parse_json(&text);
             if parsed.total() > 0 {
@@ -2217,11 +2227,50 @@ impl<'a> JsonParser<'a> {
 }
 
 #[cfg(test)]
+static NAMES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static HOLDS_NAMES_TEST_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct NamesTestGuard(Option<std::sync::MutexGuard<'static, ()>>);
+
+#[cfg(test)]
+impl Drop for NamesTestGuard {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            HOLDS_NAMES_TEST_LOCK.with(|c| c.set(false));
+        }
+    }
+}
+
+#[cfg(test)]
+fn acquire_names_lock_if_not_held() -> NamesTestGuard {
+    if HOLDS_NAMES_TEST_LOCK.with(|c| c.get()) {
+        NamesTestGuard(None)
+    } else {
+        let g = NAMES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        HOLDS_NAMES_TEST_LOCK.with(|c| c.set(true));
+        NamesTestGuard(Some(g))
+    }
+}
+
+/// Serializes unit tests that reload the process-global `NAME_TABLE` (including indirect
+/// `MenyooState::new()` calls on other test threads) so parallel `cargo test` never races.
+#[cfg(test)]
+pub(crate) fn test_lock() -> NamesTestGuard {
+    acquire_names_lock_if_not_held()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
+    fn global_lock() -> NamesTestGuard {
+        test_lock()
+    }
 
     #[test]
     fn category_parse_and_label() {
@@ -2349,7 +2398,7 @@ mod tests {
 
     #[test]
     fn global_reload_and_lookup_roundtrip() {
-        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
             "menyoo_names_test_{}_{}",
             std::process::id(),
@@ -2407,7 +2456,7 @@ mod tests {
 
     #[test]
     fn animations_and_wardrobe_items_roundtrip_and_zero_filter() {
-        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
             "menyoo_names_ext_test_{}_{}",
             std::process::id(),
@@ -2467,7 +2516,7 @@ mod tests {
 
     #[test]
     fn missions_section_roundtrip_and_zero_filter() {
-        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
             "menyoo_names_missions_test_{}_{}",
             std::process::id(),
@@ -2516,7 +2565,7 @@ mod tests {
 
     #[test]
     fn stats_section_roundtrip_and_zero_filter() {
-        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
             "menyoo_names_stats_test_{}_{}",
             std::process::id(),
@@ -2563,7 +2612,7 @@ mod tests {
 
     #[test]
     fn body_morphs_and_tattoos_schema_v4_roundtrip_and_zero_filter() {
-        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
             "menyoo_names_v4_test_{}_{}",
             std::process::id(),
@@ -2633,7 +2682,7 @@ mod tests {
 
     #[test]
     fn schema_v5_gender_grooming_outfits_and_inventory_items_roundtrip() {
-        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
             "menyoo_names_v5_test_{}_{}",
             std::process::id(),
@@ -2712,7 +2761,7 @@ mod tests {
 
     #[test]
     fn schema_v6_locations_atlas_roundtrip_and_zero_filter() {
-        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = global_lock();
         let dir = std::env::temp_dir().join(format!(
             "menyoo_names_v6_test_{}_{}",
             std::process::id(),

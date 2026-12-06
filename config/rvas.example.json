@@ -1,6 +1,6 @@
 {
-  "schema_version": 32,
-  "notes": "Cleanroom external RVA schema template (Schema v32.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
+  "schema_version": 35,
+  "notes": "Cleanroom external RVA schema template (Schema v35.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
   "globals": {
     "local_player_ped": "0x0",
     "current_vehicle": "0x0",
@@ -258,7 +258,13 @@
     "wep_group_thrown": "0x0",
     "wep_group_bow": "0x0",
     "wep_group_melee": "0x0",
-    "wep_group_unarmed": "0x0"
+    "wep_group_unarmed": "0x0",
+    "veh_cam_autocenter_base": "0x0",
+    "veh_cam_autocenter_air": "0x0",
+    "cash_safe_slot": "0x0",
+    "cash_holding_slot": "0x0",
+    "cash_atm_alt_slot": "0x0",
+    "inv_empty_guid": "0x0"
   },
   "offsets": {
     "entity_draw_handler": "0x0",
@@ -1009,10 +1015,22 @@
     "veh_mod_comp_find_attr": "0x0",
     "veh_mod_comp_remove_item": "0x0",
     "veh_randomize_plate_direct": "0x0",
-    "set_ped_can_be_knocked_off_vehicle": "0x0"
+    "set_ped_can_be_knocked_off_vehicle": "0x0",
+    "veh_params_ctor": "0x0",
+    "veh_params_dtor": "0x0",
+    "inv_lookup_slot_def": "0x0",
+    "inv_find_slots_for_item": "0x0",
+    "inv_get_root_guid": "0x0",
+    "inv_add_req_ctor": "0x0",
+    "inv_submit_single_req": "0x0",
+    "inv_add_req_dtor": "0x0",
+    "destroy_vehicle_now": "0x0",
+    "destroy_ped_deferred": "0x0",
+    "delete_vehicle_helper": "0x0"
   },
   "builtin_cheat_vehicles": [],
   "veh_mod_categories": {
+    "Preset Composites": "0x0",
     "Spoiler": "0x0",
     "Boot Lip Spoiler": "0x0",
     "Roof Spoiler": "0x0",

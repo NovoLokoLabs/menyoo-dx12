@@ -645,6 +645,7 @@ pub enum Action {
     AddStoryCash { amount: i64, bank: bool },
     CycleCashAccount,
     AddStoryCashSelected(i64),
+    ToggleUnlockCashCaps,
     RefreshCashBalances,
     AdjustWardrobeSeed,
     ApplyWardrobeSeed,
@@ -1138,6 +1139,7 @@ pub enum Action {
     ClearSkinSearch,
     AdjustBodyFat,
     AdjustBodyMuscle,
+    AdjustBodyMuscleDef,
     AdjustBodyPhysiqueScale,
     ToggleLockPhysique,
     ApplyPhysiqueQuickPreset(u8),
@@ -1194,6 +1196,7 @@ pub enum Action {
     ToggleProxyLog,
     ToggleBlockAllGameInput,
     ToggleDisableCinematicSlowmo,
+    ToggleDisableVehCamAutoCenter,
     ResetAllToVanilla,
     SaveConfigNow,
     ResetMenuSettings,
@@ -1434,6 +1437,11 @@ impl MenuItem {
             preview_spec: None,
             action,
         }
+    }
+
+    fn with_tag(mut self, tag: impl Into<String>) -> Self {
+        self.right = ItemRight::Tag(tag.into());
+        self
     }
 
     fn tag(label: &str, tag: String, desc: &str, is_live: bool) -> Self {
@@ -2215,6 +2223,7 @@ pub struct MenyooState {
     pub lod_scale: f32,
     pub body_fat: f32,
     pub body_muscle: f32,
+    pub body_muscle_def: f32,
     pub body_physique_scale: f32,
     pub lock_body_physique: bool,
     pub body_preset_idx: usize,
@@ -2331,8 +2340,11 @@ pub struct MenyooState {
     pub filtered_outfit_indices: Vec<usize>,
     /// Last observed mouse canvas coordinates so stationary parked cursors never override D-Pad/arrows.
     pub last_mouse_pos: Option<(i32, i32)>,
-    /// Ensures `startup_preset.ini` auto-applies at most once after live local player ped spawns.
+    /// Ensures `startup_preset.ini` auto-applies cleanly after live gameplay settles (Pass 1 + silent Pass 2 + ped-swap re-apply!).
     pub startup_preset_applied: bool,
+    pub startup_preset_settle_at: Option<Instant>,
+    pub active_startup_preset: Option<StartupPreset>,
+    pub startup_preset_seen_ped_seq: u64,
     /// Wave 8D toggle state for disabling vehicle tracker / sell lock.
     pub disable_veh_tracker: bool,
     /// Wave 8E inventory consumables / drugs / buffs / tools catalog state.
@@ -2395,8 +2407,10 @@ pub struct MenyooState {
     pub global_menu_search_query: String,
     pub global_search_active: bool,
     pub global_search_hits: Vec<GlobalSearchHit>,
-    /// Selected Cash Account target in `Cash & Bank` (`0` = Pocket Cash, `1` = Wallet, `2` = Family Savings).
+    /// Selected Cash Account target in `Cash & Bank` (`0` = Pocket Cash, `1` = Wallet / ATM, `2` = Safe / Stash Bag).
     pub cash_account_idx: u8,
+    /// Native reversible `$2B` Chapter 1 cash cap unlock toggle (auto-enabled on cash add / over-cap saves).
+    pub unlock_cash_caps: bool,
     /// Discovered same-Wi-Fi LAN hosts (`UDP 27016`, polled ONLY while inside `CoopOnline`).
     pub coop_lan_hosts: Vec<crate::coop::LanHostInfo>,
     pub coop_lan_last_poll: Option<Instant>,
@@ -2404,6 +2418,14 @@ pub struct MenyooState {
     pub lsc_last_scanned_veh_ptr: u64,
     /// Keeps engine time scale at 1.0x during death/arrest/crash/killcam slow-motion.
     pub disable_cinematic_slowmo: bool,
+    /// Native Schema v33 Disable Vehicle Camera Auto-Center toggle (vehicle-only, zero hooks!).
+    pub disable_veh_cam_autocenter: bool,
+    // v3.1.4 Clickable Animated Header Magnifying Glass Search Button (`0.000 ms` idle once settled).
+    pub search_btn_hovered: bool,
+    pub search_btn_hover_t: f32,
+    pub search_btn_click_at: Option<Instant>,
+    pub search_btn_glint_at: Option<Instant>,
+    last_ui_anim_tick: Option<Instant>,
 }
 
 impl MenyooState {
@@ -2734,6 +2756,7 @@ impl MenyooState {
             lod_scale: 1.0,
             body_fat: 0.0,
             body_muscle: 0.0,
+            body_muscle_def: 0.0,
             body_physique_scale: 1.0,
             lock_body_physique: false,
             body_preset_idx: 0,
@@ -2842,6 +2865,9 @@ impl MenyooState {
             filtered_outfit_indices: Vec::new(),
             last_mouse_pos: None,
             startup_preset_applied: false,
+            startup_preset_settle_at: None,
+            active_startup_preset: None,
+            startup_preset_seen_ped_seq: 0,
             disable_veh_tracker: false,
             inventory_catalog: Vec::new(),
             inventory_categories: vec!["All".to_string()],
@@ -2894,13 +2920,21 @@ impl MenyooState {
             global_search_active: false,
             global_search_hits: Vec::new(),
             cash_account_idx: 0,
+            unlock_cash_caps: false,
             coop_lan_hosts: Vec::new(),
             coop_lan_last_poll: None,
             lsc_last_scanned_veh_ptr: 0,
             disable_cinematic_slowmo: false,
+            disable_veh_cam_autocenter: false,
+            search_btn_hovered: false,
+            search_btn_hover_t: 0.0,
+            search_btn_click_at: None,
+            search_btn_glint_at: None,
+            last_ui_anim_tick: None,
         };
         state.player_no_hit_reactions = state.cfg.no_hit_reactions;
         state.disable_cinematic_slowmo = state.cfg.disable_cinematic_slowmo;
+        state.disable_veh_cam_autocenter = state.cfg.disable_veh_cam_autocenter;
         state.disable_clone_key = state.cfg.disable_clone_key;
         crate::config::set_block_all_game_input_while_open(state.cfg.block_all_game_input_while_open);
         state.sync_hook_loops();
@@ -3236,9 +3270,8 @@ impl MenyooState {
             | hook::LOOP_EX_SPOONER_TASK_SEQ
             | hook::LOOP_EX_SIX_STAR_LOCK;
         let mut mask_ex = hook::active_loop_mask_ex() & DYNAMIC_EX_BITS;
-        if hook::player_scale_is_active() {
-            mask_ex |= hook::LOOP_EX_PLAYER_SCALE;
-        }
+        // Player height/scale now runs strictly at GPU skin-matrix render time (never arms
+        // `LOOP_EX_PLAYER_SCALE` physics-warp lock so character movement stays 100% unlocked!).
         if self.player_breathe_fire { mask_ex |= hook::LOOP_EX_BREATHE_FIRE; }
         if self.player_ghost_rider { mask_ex |= hook::LOOP_EX_GHOST_RIDER; }
         if self.player_forcefield { mask_ex |= hook::LOOP_EX_FORCEFIELD; }
@@ -3281,6 +3314,8 @@ impl MenyooState {
         if self.disable_veh_tracker { mask_ex |= hook::LOOP_EX_DISABLE_TRACKER; }
         if self.player_no_hit_reactions { mask_ex |= hook::LOOP_EX_NO_HIT_REACTIONS; }
         if self.disable_cinematic_slowmo { mask_ex |= hook::LOOP_EX_NO_CINEMATIC_SLOWMO; }
+        if self.disable_veh_cam_autocenter { mask_ex |= hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER; }
+        if self.unlock_cash_caps { mask_ex |= hook::LOOP_EX_UNLOCK_CASH_CAPS; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -3989,6 +4024,9 @@ impl MenyooState {
             height_cm: self.body_height_cm,
             sync_body,
         });
+        if sync_body && self.body_muscle_def > 0.005 {
+            let _ = hook::enqueue(MainThreadCmd::SetBodyMuscleDefinition(self.body_muscle_def));
+        }
     }
 
     /// Cross-names `rvas.builtin_vehicles` from resolved `live_vehicles` by `hash64`
@@ -4948,8 +4986,8 @@ impl MenyooState {
                     let acct = self.cash_account_idx % 3;
                     let acct_lbl = match acct {
                         0 => "Pocket Cash",
-                        1 => "Wallet Cash",
-                        _ => "Bank / Family Savings",
+                        1 => "Wallet / ATM Account",
+                        _ => "Safe / Stash Bag",
                     };
                     let _ = hook::enqueue(MainThreadCmd::RemoveStoryCashAccount {
                         amount,
@@ -4981,9 +5019,13 @@ impl MenyooState {
                     let acct = self.cash_account_idx % 3;
                     let acct_lbl = match acct {
                         0 => "Pocket Cash",
-                        1 => "Wallet Cash",
-                        _ => "Bank / Family Savings",
+                        1 => "Wallet / ATM Account",
+                        _ => "Safe / Stash Bag",
                     };
+                    if clamped > 0 {
+                        self.unlock_cash_caps = true;
+                        self.sync_hook_loops();
+                    }
                     let _ = hook::enqueue(MainThreadCmd::SetStoryCashAccount {
                         amount: clamped,
                         account: acct,
@@ -5010,12 +5052,115 @@ impl MenyooState {
         }
     }
 
-    /// Opens the Global Menu Search prompt from any open submenu (`MainMenu` entry or `Ctrl+F`).
+    /// Opens the Global Menu Search prompt from any open submenu (`MainMenu` entry, header button, or `Ctrl+F`).
     pub fn trigger_global_menu_search(&mut self) {
         if !self.is_open || self.text_prompt.is_some() || self.pending_rebind.is_some() {
             return;
         }
         self.open_text_prompt(TextPromptKind::GlobalMenuSearch);
+    }
+
+    /// Ergonomic alias for opening Global Menu Search from any open submenu (e.g. header search button).
+    pub fn open_global_search(&mut self) {
+        self.trigger_global_menu_search();
+    }
+
+    /// Exact virtual-canvas (`1920x1080`) rect `(x, y, w, h)` for the clickable animated Magnifying
+    /// Glass Search Button inside BOTH Modern Revamp and Classic (including Shop Banner) headers.
+    pub fn header_search_button_rect_for(&self, visible_rows: usize) -> (i32, i32, i32, i32) {
+        const CANVAS_W: i32 = 1920;
+        const CANVAS_H: i32 = 1080;
+        const MENU_W: i32 = 384;
+        const ROW_H: i32 = 38;
+        const BTN_SIZE: i32 = 34;
+
+        let menu_x = (((0.06 + self.cfg.menu_pos_x) * CANVAS_W as f32).round() as i32)
+            .clamp(16, CANVAS_W - MENU_W - 16);
+        let vis_rows = visible_rows.min(MENU_MAXOP) as i32;
+        let list_h = vis_rows * ROW_H;
+
+        let (header_y, banner_h) = if self.cfg.modern_ui {
+            let pad_v = 8i32;
+            let banner_h = 84i32;
+            let footer_h = 38i32;
+            let min_list_y = banner_h + pad_v + 12;
+            let max_list_y = (CANVAS_H - list_h - pad_v - footer_h - 16).max(min_list_y);
+            let list_y = (((0.159 + self.cfg.menu_pos_y) * CANVAS_H as f32).round() as i32)
+                .clamp(min_list_y, max_list_y);
+            (list_y - pad_v - banner_h, banner_h)
+        } else {
+            let banner_h = 90i32;
+            let lower_stripe_h = 22i32;
+            let footer_h = 37i32;
+            let min_list_y = banner_h + lower_stripe_h + 12;
+            let max_list_y = (CANVAS_H - list_h - footer_h - 16).max(min_list_y);
+            let list_y = (((0.159 + self.cfg.menu_pos_y) * CANVAS_H as f32).round() as i32)
+                .clamp(min_list_y, max_list_y);
+            let has_shop_banner = self.cfg.category_banners
+                && !self.cfg.rainbow_mode
+                && matches!(
+                    self.current_sub,
+                    SubmenuId::WeaponOptions
+                        | SubmenuId::WeaponAttachments
+                        | SubmenuId::WeaponFunMods
+                        | SubmenuId::VehicleCustoms
+                        | SubmenuId::VehicleLscMods
+                        | SubmenuId::VehicleExtras
+                        | SubmenuId::VehicleDoors
+                        | SubmenuId::SavedVehicles
+                        | SubmenuId::VehicleTechSystems
+                        | SubmenuId::VehicleSpawner
+                );
+            let hy = if has_shop_banner {
+                list_y - banner_h - lower_stripe_h
+            } else {
+                list_y - banner_h
+            };
+            (hy, banner_h)
+        };
+
+        (menu_x + MENU_W - 46, header_y + (banner_h - BTN_SIZE) / 2, BTN_SIZE, BTN_SIZE)
+    }
+
+    /// Exact header search button rect `(x, y, w, h)` using standard visible-row clamping.
+    pub fn header_search_button_rect(&self) -> (i32, i32, i32, i32) {
+        self.header_search_button_rect_for(MENU_MAXOP)
+    }
+
+    /// Advances lightweight header search button hover, click-ripple, and open-glint animations
+    /// ONLY while the menu is open (`0` extra redraws / `0.000 ms` idle once settled!).
+    pub fn step_ui_animations(&mut self, dt_s: f32) {
+        if !self.is_open {
+            return;
+        }
+        let dt = if dt_s.is_finite() { dt_s.clamp(0.0, 0.1) } else { 0.0 };
+        let target = if self.search_btn_hovered { 1.0f32 } else { 0.0f32 };
+        let diff = target - self.search_btn_hover_t;
+        if diff.abs() > 1e-4 {
+            let step = dt * 8.5;
+            if diff.abs() <= step {
+                self.search_btn_hover_t = target;
+            } else {
+                self.search_btn_hover_t = (self.search_btn_hover_t + diff.signum() * step).clamp(0.0, 1.0);
+            }
+            self.dirty = true;
+        }
+        if let Some(t) = self.search_btn_click_at {
+            if t.elapsed().as_secs_f32() < 0.42 {
+                self.dirty = true;
+            } else {
+                self.search_btn_click_at = None;
+                self.dirty = true;
+            }
+        }
+        if let Some(t) = self.search_btn_glint_at {
+            if t.elapsed().as_secs_f32() < 0.85 {
+                self.dirty = true;
+            } else {
+                self.search_btn_glint_at = None;
+                self.dirty = true;
+            }
+        }
     }
 
     /// Runs an on-demand case-insensitive search across all Menyoo submenus (`0 ms` idle cost —
@@ -5283,8 +5428,24 @@ impl MenyooState {
             player_no_witnesses: self.player_no_witnesses,
             player_bulletproof_in_veh: self.player_bulletproof_in_veh,
             player_cctv_stealth: self.player_cctv_shield,
+            player_leave_engine_on: self.player_leave_engine_on,
+            player_no_auto_holster: self.player_no_auto_holster,
+            player_no_melee_ko: self.player_no_melee_ko,
+            player_keep_props: self.player_keep_props,
+            player_stealth_stance: self.player_stealth_stance,
+            player_zero_g_ragdoll: self.player_zero_g_ragdoll,
+            player_no_open_carry_panic: self.player_no_open_carry_panic,
+            player_one_shot_npcs: self.player_one_shot_npcs,
+            player_parachute_glide: self.player_parachute_glide,
+            player_scuba_dive: self.player_scuba_dive,
+            player_eagle_eye: self.player_eagle_eye,
             player_scale: self.player_scale,
             body_height_cm: self.body_height_cm,
+            body_fat: self.body_fat,
+            body_muscle: self.body_muscle,
+            body_muscle_def: self.body_muscle_def,
+            body_physique_scale: self.body_physique_scale,
+            lock_body_physique: self.lock_body_physique,
             disable_clone_key: self.disable_clone_key,
             disable_veh_tracker: self.disable_veh_tracker,
             veh_invincible: self.veh_invincible,
@@ -5296,15 +5457,35 @@ impl MenyooState {
             veh_rainbow: self.veh_rainbow,
             veh_neon_enabled: self.veh_neon_enabled,
             veh_rainbow_neon: self.veh_rainbow_neon,
+            veh_horn_boost: self.veh_horn_boost,
+            veh_car_jump: self.veh_car_jump,
+            veh_super_brake: self.veh_super_brake,
+            veh_sticky_tires: self.veh_sticky_tires,
+            veh_drive_on_water: self.veh_drive_on_water,
+            veh_super_downforce: self.veh_super_downforce,
+            veh_ramp_plow: self.veh_ramp_plow,
+            veh_slipstream: self.veh_slipstream,
+            veh_radio_muted: self.veh_radio_muted,
+            veh_weapons: self.veh_weapons,
+            veh_fly: self.veh_fly,
             veh_power_mult: self.veh_power_mult,
             veh_grip_mult: self.veh_grip_mult,
             veh_fuel_rate: self.veh_fuel_rate,
+            veh_max_speed: self.veh_max_speed,
+            veh_slam_z: self.veh_slam_z,
             wep_inf_ammo: self.wep_inf_ammo,
             wep_no_reload: self.wep_no_reload,
             wep_one_hit: self.wep_one_hit,
+            wep_damage_mult: self.wep_damage_mult,
             wep_explosive: self.wep_explosive,
             wep_fire: self.wep_fire,
+            wep_explosive_melee: self.wep_explosive_melee,
             wep_no_degradation: self.wep_no_degradation,
+            wep_fast_reload: self.wep_fast_reload,
+            wep_aimbot: self.wep_aimbot,
+            wep_triggerbot: self.wep_triggerbot,
+            wep_tranq_rounds: self.wep_tranq_rounds,
+            wep_flashlight: self.wep_flashlight,
             wep_engine_rapid_fire: self.wep_engine_rapid_fire,
             wep_engine_rapid_fire_mult: self.wep_engine_rapid_fire_mult,
             rel_locked: self.rel_locked,
@@ -5313,6 +5494,13 @@ impl MenyooState {
             temp_raw_score: self.temp_raw_score,
             reveal_full_map: self.cfg.reveal_full_map,
             disable_cinematic_slowmo: self.disable_cinematic_slowmo,
+            disable_veh_cam_autocenter: self.disable_veh_cam_autocenter,
+            unlock_cash_caps: self.unlock_cash_caps || hook::cash_caps_unlocked(),
+            auto_tp_waypoint: self.auto_tp_waypoint,
+            world_gravity: self.world_gravity,
+            moon_gravity: self.moon_gravity,
+            world_time_scale: self.world_time_scale,
+            sea_level_offset: self.sea_level_offset,
         }
     }
 
@@ -5321,6 +5509,7 @@ impl MenyooState {
     pub fn apply_boot_persisted_config(&mut self) {
         self.player_no_hit_reactions = self.cfg.no_hit_reactions;
         self.disable_cinematic_slowmo = self.cfg.disable_cinematic_slowmo;
+        self.disable_veh_cam_autocenter = self.cfg.disable_veh_cam_autocenter;
         crate::config::set_block_all_game_input_while_open(self.cfg.block_all_game_input_while_open);
         self.disable_clone_key = self.cfg.disable_clone_key;
         self.disable_all_npcs = self.cfg.disable_all_npcs;
@@ -5355,6 +5544,9 @@ impl MenyooState {
         if self.cfg.reveal_full_map {
             let _ = hook::enqueue(MainThreadCmd::SetRevealFullMap(true));
         }
+        if self.disable_veh_cam_autocenter {
+            let _ = hook::enqueue(MainThreadCmd::SetDisableVehCamAutoCenter(true));
+        }
         if self.permanent_skin_enabled && self.permanent_skin_hash64 != 0 {
             let _ = hook::enqueue(MainThreadCmd::SetPermanentSkin {
                 enabled: true,
@@ -5366,8 +5558,12 @@ impl MenyooState {
         self.sync_bridge();
     }
 
-    /// Safely applies a `StartupPreset` (RAM/performance + safe cheats only; never Chaos/Zombie/FreeCam).
+    /// Safely applies a `StartupPreset` (RAM/performance + ALL safe cheats; never Chaos/Zombie/FreeCam).
     pub fn apply_startup_preset(&mut self, p: &StartupPreset, from_boot: bool) {
+        self.apply_startup_preset_inner(p, from_boot, true);
+    }
+
+    fn apply_startup_preset_inner(&mut self, p: &StartupPreset, from_boot: bool, show_toast: bool) {
         self.lod_scale = p.lod_scale.clamp(0.10, 3.00);
         let _ = hook::enqueue(MainThreadCmd::SetLodScale(self.lod_scale));
 
@@ -5446,6 +5642,35 @@ impl MenyooState {
         if self.player_cctv_shield {
             let _ = hook::enqueue(MainThreadCmd::SetCctvStealthShield(true));
         }
+        self.player_leave_engine_on = p.player_leave_engine_on;
+        if self.player_leave_engine_on {
+            let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 72, enable: true });
+        }
+        self.player_no_auto_holster = p.player_no_auto_holster;
+        if self.player_no_auto_holster {
+            let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 108, enable: true });
+        }
+        self.player_no_melee_ko = p.player_no_melee_ko;
+        if self.player_no_melee_ko {
+            let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 242, enable: true });
+        }
+        self.player_keep_props = p.player_keep_props;
+        if self.player_keep_props {
+            let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 310, enable: false });
+        }
+        self.player_stealth_stance = p.player_stealth_stance;
+        if self.player_stealth_stance {
+            let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 123, enable: true });
+        }
+        self.player_zero_g_ragdoll = p.player_zero_g_ragdoll;
+        if self.player_zero_g_ragdoll {
+            let _ = hook::enqueue(MainThreadCmd::SetPedConfigFlag { flag: 477, enable: true });
+        }
+        self.player_no_open_carry_panic = p.player_no_open_carry_panic;
+        self.player_one_shot_npcs = p.player_one_shot_npcs;
+        self.player_parachute_glide = p.player_parachute_glide;
+        self.player_scuba_dive = p.player_scuba_dive;
+        self.player_eagle_eye = p.player_eagle_eye;
 
         self.disable_clone_key = p.disable_clone_key;
         let _ = hook::enqueue(MainThreadCmd::SetDisableCloneKey(self.disable_clone_key));
@@ -5475,6 +5700,20 @@ impl MenyooState {
             let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonChannels([true; 4]));
         }
         self.veh_rainbow_neon = p.veh_rainbow_neon;
+        self.veh_horn_boost = p.veh_horn_boost;
+        self.veh_car_jump = p.veh_car_jump;
+        self.veh_super_brake = p.veh_super_brake;
+        self.veh_sticky_tires = p.veh_sticky_tires;
+        self.veh_drive_on_water = p.veh_drive_on_water;
+        self.veh_super_downforce = p.veh_super_downforce;
+        self.veh_ramp_plow = p.veh_ramp_plow;
+        self.veh_slipstream = p.veh_slipstream;
+        self.veh_radio_muted = p.veh_radio_muted;
+        if self.veh_radio_muted {
+            let _ = hook::enqueue(MainThreadCmd::SetVehicleRadioMute(true));
+        }
+        self.veh_weapons = p.veh_weapons;
+        self.veh_fly = p.veh_fly;
         self.veh_power_mult = p.veh_power_mult.clamp(0.5, 10.0);
         self.veh_grip_mult = p.veh_grip_mult.clamp(0.25, 2.50);
         if (self.veh_grip_mult - 1.0).abs() > 0.02 {
@@ -5484,15 +5723,42 @@ impl MenyooState {
         if (self.veh_fuel_rate - 1.0).abs() > 0.02 {
             let _ = hook::enqueue(MainThreadCmd::SetVehicleFuelRate(self.veh_fuel_rate));
         }
+        self.veh_max_speed = p.veh_max_speed.clamp(0.0, 220.0);
+        self.veh_slam_z = p.veh_slam_z.clamp(-0.35, 0.35);
+        // Arm persistent vehicle auto-apply so non-loop car mods apply automatically when boarding your first car!
+        hook::set_startup_preset_veh_spec(Some(hook::PresetVehSpec {
+            bulletproof_tires: self.veh_bulletproof_tires,
+            drift_mode: self.veh_drift_mode,
+            neon_enabled: self.veh_neon_enabled,
+            grip_mult: self.veh_grip_mult,
+            fuel_rate: self.veh_fuel_rate,
+            radio_muted: self.veh_radio_muted,
+        }));
 
         self.wep_inf_ammo = p.wep_inf_ammo;
         self.wep_no_reload = p.wep_no_reload;
         self.wep_one_hit = p.wep_one_hit;
+        self.wep_damage_mult = p.wep_damage_mult.clamp(0.25, 1000.0);
+        if self.wep_one_hit {
+            let _ = hook::enqueue(MainThreadCmd::SetOneHitKill(true));
+            let _ = hook::enqueue(MainThreadCmd::SetDamageMult(1000.0));
+        } else if (self.wep_damage_mult - 1.0).abs() > 0.02 {
+            let _ = hook::enqueue(MainThreadCmd::SetDamageMult(self.wep_damage_mult));
+        }
         self.wep_explosive = p.wep_explosive;
         self.wep_fire = p.wep_fire;
+        self.wep_explosive_melee = p.wep_explosive_melee;
         self.wep_no_degradation = p.wep_no_degradation;
         if self.wep_no_degradation {
             let _ = hook::enqueue(MainThreadCmd::SetWeaponNeverDegrade(true));
+        }
+        self.wep_fast_reload = p.wep_fast_reload;
+        self.wep_aimbot = p.wep_aimbot;
+        self.wep_triggerbot = p.wep_triggerbot;
+        self.wep_tranq_rounds = p.wep_tranq_rounds;
+        self.wep_flashlight = p.wep_flashlight;
+        if self.wep_flashlight {
+            let _ = hook::enqueue(MainThreadCmd::SetWeaponFlashlight(true));
         }
         self.wep_engine_rapid_fire = p.wep_engine_rapid_fire;
         self.wep_engine_rapid_fire_mult = p.wep_engine_rapid_fire_mult.clamp(1.5, 10.0);
@@ -5508,7 +5774,18 @@ impl MenyooState {
             let _ = hook::enqueue(MainThreadCmd::SetPlayerScale(self.player_scale));
         }
         self.body_height_cm = p.body_height_cm.clamp(120, 240);
-        if self.body_height_cm != 180 {
+        self.body_fat = p.body_fat.clamp(-1.0, 1.0);
+        self.body_muscle = p.body_muscle.clamp(-0.5, 1.0);
+        self.body_muscle_def = p.body_muscle_def.clamp(0.0, 1.5);
+        self.body_physique_scale = p.body_physique_scale.clamp(0.75, 1.35);
+        self.lock_body_physique = p.lock_body_physique;
+        if self.body_height_cm != 180
+            || self.body_fat.abs() > 0.01
+            || self.body_muscle.abs() > 0.01
+            || self.body_muscle_def > 0.005
+            || (self.body_physique_scale - 1.0).abs() > 0.01
+            || self.lock_body_physique
+        {
             self.sync_body_and_nutrition(true);
         }
         self.rel_locked = p.rel_locked;
@@ -5530,24 +5807,57 @@ impl MenyooState {
         }
         self.disable_cinematic_slowmo = p.disable_cinematic_slowmo;
         self.cfg.disable_cinematic_slowmo = p.disable_cinematic_slowmo;
+        self.disable_veh_cam_autocenter = p.disable_veh_cam_autocenter;
+        self.cfg.disable_veh_cam_autocenter = p.disable_veh_cam_autocenter;
+        let _ = hook::enqueue(MainThreadCmd::SetDisableVehCamAutoCenter(
+            self.disable_veh_cam_autocenter,
+        ));
+        self.unlock_cash_caps = p.unlock_cash_caps;
+        if self.unlock_cash_caps {
+            let _ = hook::enqueue(MainThreadCmd::SetUnlockCashCaps(true));
+        }
+        self.auto_tp_waypoint = p.auto_tp_waypoint;
+        self.moon_gravity = p.moon_gravity;
+        self.world_gravity = if self.moon_gravity {
+            0.25
+        } else {
+            p.world_gravity.clamp(0.05, 2.50)
+        };
+        if (self.world_gravity - 1.0).abs() > 0.02 {
+            let _ = hook::enqueue(MainThreadCmd::SetWorldGravity(self.world_gravity));
+        }
+        self.world_time_scale = p.world_time_scale.clamp(0.10, 2.00);
+        if (self.world_time_scale - 1.0).abs() > 0.02 {
+            let _ = hook::enqueue(MainThreadCmd::SetTimeScale(self.world_time_scale));
+        }
+        self.sea_level_offset = p.sea_level_offset.clamp(-50.0, 120.0);
+        if self.sea_level_offset.abs() > 0.05 {
+            let _ = hook::enqueue(MainThreadCmd::SetSeaLevelOffset(self.sea_level_offset));
+        }
+
+        self.active_startup_preset = Some(p.clone());
+        self.startup_preset_seen_ped_seq = hook::local_ped_swap_seq();
+        hook::set_startup_preset_watch_ped_swap(true);
 
         self.sync_hook_loops();
         self.sync_bridge();
         self.dirty = true;
-        self.push_toast(
-            "Startup Preset",
-            if from_boot {
-                "Startup Preset Applied"
-            } else {
-                "Preset Loaded"
-            },
-            &format!(
-                "Applied LOD {:.2}x, Ped {:.2}x, Traffic {:.2}x & saved safe cheats!",
-                self.lod_scale, self.ped_density, self.veh_density
-            ),
-            Duration::from_secs(4),
-            true,
-        );
+        if show_toast {
+            self.push_toast(
+                "Startup Preset",
+                if from_boot {
+                    "Startup Preset Applied"
+                } else {
+                    "Preset Loaded"
+                },
+                &format!(
+                    "Applied LOD {:.2}x, Ped {:.2}x, Traffic {:.2}x & saved safe cheats!",
+                    self.lod_scale, self.ped_density, self.veh_density
+                ),
+                Duration::from_secs(4),
+                true,
+            );
+        }
     }
 
     pub fn handle_mouse(
@@ -5586,13 +5896,43 @@ impl MenyooState {
 
         let items = self.build_items();
         let total = items.len();
+        let vis_rows = total.min(MENU_MAXOP);
+
+        // Header clickable animated Magnifying Glass Search button (checked BEFORE `list_y` bounds
+        // and even when list is empty so users can search from ANY submenu in 1 click!).
+        if self.text_prompt.is_none() && self.pending_rebind.is_none() {
+            let (bx, by, bw, bh) = self.header_search_button_rect_for(vis_rows);
+            let inside_search = cx >= bx && cx < bx + bw && cy >= by && cy < by + bh;
+            if inside_search != self.search_btn_hovered {
+                self.search_btn_hovered = inside_search;
+                self.dirty = true;
+            }
+            if inside_search && left_click {
+                self.search_btn_click_at = Some(Instant::now());
+                sound::play(MenuSound::Select);
+                self.open_global_search();
+                self.dirty = true;
+                return;
+            }
+        }
+
         if total == 0 {
             return;
         }
         let menu_w = 384i32;
-        let menu_x = ((0.06 + self.cfg.menu_pos_x) * 1920.0).round() as i32;
-        let list_y = ((0.159 + self.cfg.menu_pos_y) * 1080.0).round() as i32;
+        let menu_x = (((0.06 + self.cfg.menu_pos_x) * 1920.0).round() as i32)
+            .clamp(16, 1920 - menu_w - 16);
         let row_h = 38i32;
+        let list_h = (vis_rows as i32) * row_h;
+        let list_y = if self.cfg.modern_ui {
+            let min_y = 84 + 8 + 12;
+            let max_y = (1080 - list_h - 8 - 38 - 16).max(min_y);
+            (((0.159 + self.cfg.menu_pos_y) * 1080.0).round() as i32).clamp(min_y, max_y)
+        } else {
+            let min_y = 90 + 22 + 12;
+            let max_y = (1080 - list_h - 37 - 16).max(min_y);
+            (((0.159 + self.cfg.menu_pos_y) * 1080.0).round() as i32).clamp(min_y, max_y)
+        };
 
         let cur_1 = self.current_op + 1;
         let start_idx = if total <= MENU_MAXOP || cur_1 < MENU_SCROLLOP {
@@ -5754,6 +6094,24 @@ impl MenyooState {
             self.dirty = true;
         }
 
+        // Silent Startup Preset Pass 2 (post-save-load settle +4s) & lock-free ped-swap re-apply (`0.000 ms` idle!).
+        if let Some(settle_at) = self.startup_preset_settle_at
+            && now >= settle_at
+        {
+            self.startup_preset_settle_at = None;
+            if let Some(preset) = self.active_startup_preset.clone() {
+                self.apply_startup_preset_inner(&preset, true, false);
+            }
+        } else if self.active_startup_preset.is_some() {
+            let cur_seq = hook::local_ped_swap_seq();
+            if cur_seq != self.startup_preset_seen_ped_seq {
+                self.startup_preset_seen_ped_seq = cur_seq;
+                if let Some(preset) = self.active_startup_preset.clone() {
+                    self.apply_startup_preset_inner(&preset, true, false);
+                }
+            }
+        }
+
         // Poll read-only live world telemetry at 4 Hz (250 ms) strictly when menu/HUD need world data
         // OR once during boot until `startup_preset_applied` finishes (then returns to 0.00 ms idle!).
         let need_world = self.is_open
@@ -5814,14 +6172,16 @@ impl MenyooState {
                 let prev_clock_hms = self.world.clock_hms;
                 self.world = w;
                 crate::plugins::update_world_snapshot(w.ped_ptr, w.current_veh_ptr, w.player_xyz);
-                let hook_ready = hook::is_installed() && hook::tick_count() >= 15;
+                let hook_ready = hook::is_installed() && hook::tick_count() >= 45;
                 if w.ped_ptr != 0 && hook_ready && !self.startup_preset_applied {
                     self.startup_preset_applied = true;
                     self.apply_boot_persisted_config();
                     if self.cfg.startup_preset_auto_apply
                         && let Some(preset) = StartupPreset::load(&self.stuff_dir)
                     {
-                        self.apply_startup_preset(&preset, true);
+                        self.apply_startup_preset_inner(&preset, true, true);
+                        // Schedule ONE silent Pass 2 (+4s) after save-load/intro scripts finish initializing!
+                        self.startup_preset_settle_at = Some(now + Duration::from_secs(4));
                     }
                 }
                 let allow_initial_scan = !hook::auto_install_env() || hook_ready;
@@ -5936,6 +6296,15 @@ impl MenyooState {
             self.last_glare_tick = now;
             self.dirty = true;
         }
+        // Header Search Button hover, click-ripple & welcome glint animations (0 extra redraws once settled!).
+        if self.is_open {
+            let dt_s = self
+                .last_ui_anim_tick
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.0, 0.05))
+                .unwrap_or(1.0 / 60.0);
+            self.last_ui_anim_tick = Some(now);
+            self.step_ui_animations(dt_s);
+        }
         // Live HUD widget redraw cadence: 8 Hz (125 ms) for motion widgets, 4 Hz (250 ms) for FPS/Telemetry/Clock.
         let need_fast_hud = self.cfg.display_analogue_clock
             || self.cfg.display_speedo
@@ -5975,6 +6344,12 @@ impl MenyooState {
             self.current_op = 0;
         }
         self.clamp_selection(true);
+        let now = Instant::now();
+        self.search_btn_hovered = false;
+        self.search_btn_hover_t = 0.0;
+        self.search_btn_click_at = None;
+        self.search_btn_glint_at = Some(now);
+        self.last_ui_anim_tick = Some(now);
         sound::play(MenuSound::FocusIn);
         if !self.first_open_done {
             self.first_open_done = true;
@@ -5999,6 +6374,11 @@ impl MenyooState {
         self.looc_sub = self.current_sub;
         self.is_open = false;
         self.last_mouse_pos = None;
+        self.search_btn_hovered = false;
+        self.search_btn_hover_t = 0.0;
+        self.search_btn_click_at = None;
+        self.search_btn_glint_at = None;
+        self.last_ui_anim_tick = None;
         self.clear_ghost_vehicle_preview();
         sound::play(MenuSound::Back);
         self.sync_bridge();
@@ -6787,41 +7167,51 @@ impl MenyooState {
                     format!("{sign}${formatted}")
                 };
                 items.push(MenuItem::sep("---Live Story Mode Balances---"));
-                items.push(MenuItem::tag("Pocket Cash", fmt_dollars(d.cash_pocket), "Live Story Mode pocket CURRENCY_CASH balance (matches top-right HUD)", true));
-                items.push(MenuItem::tag("Wallet Cash", fmt_dollars(d.cash_wallet), "Live Story Mode wallet + holding CURRENCY_CASH balance", true));
-                items.push(MenuItem::tag("Bank Account", fmt_dollars(d.cash_bank), "Live Story Mode bank + safe CURRENCY_CASH balance", true));
+                items.push(MenuItem::tag("Pocket Cash", fmt_dollars(d.cash_pocket), "Live Story Mode pocket CURRENCY_CASH balance (shop-spendable, top-right green icon)", true));
+                items.push(MenuItem::tag("Wallet / ATM Account", fmt_dollars(d.cash_wallet), "Live Story Mode checking / ATM CURRENCY_CASH balance (shop-spendable, top-right purple icon)", true));
+                items.push(MenuItem::tag("Safe / Stash Bag", fmt_dollars(d.cash_bank), "Live Story Mode safe / stash bag CURRENCY_CASH balance (top-right green bag icon)", true));
                 items.push(MenuItem::tag(
                     "Total Net Cash",
                     fmt_dollars(d.cash_wallet.saturating_add(d.cash_bank).saturating_add(d.cash_pocket)),
-                    "Combined Pocket + Wallet + Bank currency balance",
+                    "Combined Pocket + Wallet / ATM + Safe / Stash Bag currency balance",
                     true,
                 ));
                 items.push(MenuItem::option("Refresh Live Balances", Action::RefreshCashBalances, "Queries CInventory::GetCurrencyBalance on main simulation thread", true));
-                let acct_names = ["Pocket Cash", "Wallet Cash", "Bank / Family Savings"];
-                let acct_lbl = acct_names[(self.cash_account_idx as usize) % acct_names.len()];
+                items.push(MenuItem::toggle(
+                    "Unlock Cash Caps ($2B Spendable)",
+                    self.unlock_cash_caps || hook::cash_caps_unlocked(),
+                    Action::ToggleUnlockCashCaps,
+                    "Raises Ch1 $15K/$20K cash caps to $2B so money updates HUD/Phone & spends everywhere!",
+                    true,
+                ));
+                let acct_names = ["Pocket Cash", "Wallet / ATM Account", "Safe / Stash Bag"];
+                let acct_short = ["Pocket Cash", "Wallet / ATM", "Safe / Bag"];
+                let acct_idx = (self.cash_account_idx as usize) % acct_names.len();
+                let acct_lbl = acct_names[acct_idx];
+                let acct_tag = acct_short[acct_idx];
                 items.push(MenuItem::sep("---Add Story Mode Cash (LIVE)---"));
                 items.push(MenuItem::slider(
                     "Cash Account",
                     acct_lbl.into(),
                     Action::CycleCashAccount,
-                    "Choose target Story Mode account: Pocket Cash, Wallet Cash, or Bank / Family Savings (bypasses Chapter 1 cap)!",
+                    "Choose target Story Mode account: Pocket Cash, Wallet / ATM Account, or Safe / Stash Bag (100% native & spendable)!",
                     true,
                 ));
-                items.push(MenuItem::option(&format!("Add $1,000 ({acct_lbl})"), Action::AddStoryCashSelected(1_000), "Adds +$1,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Add $10,000 ({acct_lbl})"), Action::AddStoryCashSelected(10_000), "Adds +$10,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Add $100,000 ({acct_lbl})"), Action::AddStoryCashSelected(100_000), "Adds +$100,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Add $1,000,000 ({acct_lbl})"), Action::AddStoryCashSelected(1_000_000), "Adds +$1,000,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Add $10,000,000 ({acct_lbl})"), Action::AddStoryCashSelected(10_000_000), "Adds +$10,000,000 directly into the selected account (bypasses Chapter 1 cap)!", true));
-                items.push(MenuItem::option(&format!("Set Exact Cash... ({acct_lbl})"), Action::OpenTextPrompt(TextPromptKind::SetCustomCash), "Type an exact dollar balance (0 - 2B) for the selected account — bypasses Chapter 1 story limit!", true));
+                items.push(MenuItem::option(&format!("Add $1,000 ({acct_tag})"), Action::AddStoryCashSelected(1_000), "Adds +$1,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Add $10,000 ({acct_tag})"), Action::AddStoryCashSelected(10_000), "Adds +$10,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Add $100,000 ({acct_tag})"), Action::AddStoryCashSelected(100_000), "Adds +$100,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Add $1,000,000 ({acct_tag})"), Action::AddStoryCashSelected(1_000_000), "Adds +$1,000,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Add $10,000,000 ({acct_tag})"), Action::AddStoryCashSelected(10_000_000), "Adds +$10,000,000 natively into the selected account slot (updates HUD & shops)!", true));
+                items.push(MenuItem::option(&format!("Set Exact Cash... ({acct_tag})"), Action::OpenTextPrompt(TextPromptKind::SetCustomCash), "Type an exact dollar balance (0 - 2B) for the selected account — 100% native & spendable!", true));
                 items.push(MenuItem::sep("---Remove Story Mode Cash (LIVE)---"));
-                items.push(MenuItem::option(&format!("Remove $1,000 ({acct_lbl})"), Action::RemoveStoryCashSelected(1_000), "Subtracts -$1,000 from the selected account (safely clamped >= $0)!", true));
-                items.push(MenuItem::option(&format!("Remove $10,000 ({acct_lbl})"), Action::RemoveStoryCashSelected(10_000), "Subtracts -$10,000 from the selected account (safely clamped >= $0)!", true));
-                items.push(MenuItem::option(&format!("Remove $100,000 ({acct_lbl})"), Action::RemoveStoryCashSelected(100_000), "Subtracts -$100,000 from the selected account (safely clamped >= $0)!", true));
-                items.push(MenuItem::option(&format!("Remove Custom Cash... ({acct_lbl})"), Action::OpenTextPrompt(TextPromptKind::RemoveCustomCash), "Type a custom dollar amount to subtract from the selected account (clamped >= $0)!", true));
-                items.push(MenuItem::option(&format!("Zero Out Account ({acct_lbl})"), Action::ZeroStoryCashSelected, "Resets the selected Story Mode account balance cleanly to $0!", true));
-                items.push(MenuItem::sep("---Direct Family Savings Shortcuts---"));
-                items.push(MenuItem::option("Deposit $100,000 to Family Savings", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 directly into live Story Mode Family Savings / Bank!", true));
-                items.push(MenuItem::option("Deposit $1,000,000 to Family Savings", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 directly into live Story Mode Family Savings / Bank!", true));
+                items.push(MenuItem::option(&format!("Remove $1,000 ({acct_tag})"), Action::RemoveStoryCashSelected(1_000), "Subtracts -$1,000 natively from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove $10,000 ({acct_tag})"), Action::RemoveStoryCashSelected(10_000), "Subtracts -$10,000 natively from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove $100,000 ({acct_tag})"), Action::RemoveStoryCashSelected(100_000), "Subtracts -$100,000 natively from the selected account (safely clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Remove Custom Cash... ({acct_tag})"), Action::OpenTextPrompt(TextPromptKind::RemoveCustomCash), "Type a custom dollar amount to subtract natively from the selected account (clamped >= $0)!", true));
+                items.push(MenuItem::option(&format!("Zero Out Account ({acct_tag})"), Action::ZeroStoryCashSelected, "Resets the selected Story Mode account balance cleanly to $0!", true));
+                items.push(MenuItem::sep("---Direct Safe / Stash Shortcuts---"));
+                items.push(MenuItem::option("Deposit $100,000 to Safe / Stash Bag", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 natively into live Story Mode Safe / Stash Bag!", true));
+                items.push(MenuItem::option("Deposit $1,000,000 to Safe / Stash Bag", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 natively into live Story Mode Safe / Stash Bag!", true));
             }
 
             SubmenuId::WardrobeOutfits => {
@@ -7366,6 +7756,13 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::slider(
+                    "Muscle Definition (Abs/Flex)",
+                    format!("{:.2}", self.body_muscle_def),
+                    Action::AdjustBodyMuscleDef,
+                    "Native gym muscle definition across abs, back, pecs & flexing biceps (0.00 - 1.50) without inflating bones!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
                     "Body Height / Scale",
                     format!("{:.2}x", self.body_physique_scale),
                     Action::AdjustBodyPhysiqueScale,
@@ -7516,6 +7913,13 @@ impl MenyooState {
                     format!("{:+.2}", self.body_muscle),
                     Action::AdjustBodyMuscle,
                     "Updates BOTH live character muscle sculpt AND active protagonist Muscle stat!",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Muscle Definition (Abs/Flex)",
+                    format!("{:.2}", self.body_muscle_def),
+                    Action::AdjustBodyMuscleDef,
+                    "Native gym muscle definition across abs, back, pecs & flexing biceps (0.00 - 1.50) without inflating bones!",
                     true,
                 ));
                 items.push(MenuItem::slider(
@@ -8751,6 +9155,13 @@ impl MenyooState {
                 items.push(MenuItem::option("Reset Camera Roll (0 deg)", Action::ResetCamRollDeg, "Levels camera horizon back to 0 degrees!", true));
                 items.push(MenuItem::slider("Camera Vertical FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg override (20 deg Telephoto - 115 deg Ultra-Wide, 0 = Default)!", true));
                 items.push(MenuItem::option("Reset Default Camera FOV", Action::ResetCameraFov, "Unlocks camera FOV back to native Sandbox Engine gameplay default!", true));
+                items.push(MenuItem::toggle(
+                    "No Vehicle Camera Auto-Center",
+                    self.disable_veh_cam_autocenter,
+                    Action::ToggleDisableVehCamAutoCenter,
+                    "Stops the driving camera from snapping back behind cars, boats & aircraft while keeping on-foot/aiming camera untouched (persisted)!",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Multi-Point Keyframe Dolly Cam (LIVE)---"));
                 let dolly_status = format!(
                     "{} Keyframes | {}",
@@ -8868,6 +9279,13 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Freeze Vehicle Position", self.veh_frozen, Action::ToggleVehFrozen, "Freezes or unfreezes vehicle physics immediately!", true));
                 items.push(MenuItem::toggle("Auto-Flip Upright Loop", self.veh_auto_flip, Action::ToggleVehAutoFlip, "Automatically flips your car upright if it rolls upside-down!", true));
                 items.push(MenuItem::toggle("Seatbelt & Motorbike Grip (No Fall-Off)", self.player_seatbelt, Action::ToggleSeatbelt, "Keeps player glued in cars & on motorbikes during high-speed crashes (anti-eject + anti-knockoff)!", true));
+                items.push(MenuItem::toggle(
+                    "No Vehicle Camera Auto-Center",
+                    self.disable_veh_cam_autocenter,
+                    Action::ToggleDisableVehCamAutoCenter,
+                    "Stops the driving camera from snapping back behind cars, boats & aircraft (0ms native toggle, persisted)!",
+                    true,
+                ));
                 items.push(MenuItem::toggle("Auto-Repair Loop", self.veh_auto_repair, Action::ToggleVehAutoRepair, "Continuously repairs current vehicle on main game thread", true));
                 items.push(MenuItem::toggle("Rainbow Paint Mode", self.veh_rainbow, Action::ToggleVehRainbow, "LIVE 30 Hz HSV rainbow shader paint cycle on vehicle!", true));
                 items.push(MenuItem::toggle("Rainbow Underglow Neon", self.veh_rainbow_neon, Action::ToggleVehRainbowNeon, "LIVE 30 Hz HSV rainbow underglow neon cycle across all 4 tubes!", true));
@@ -10421,17 +10839,41 @@ impl MenyooState {
                 } else {
                     for &orig_idx in &self.filtered_mission_indices {
                         if let Some(m) = self.mission_catalog.get(orig_idx) {
+                            let is_ft = m.description.contains("[Free-Roam Tutorial]")
+                                || m.name.starts_with("FT_");
+                            let is_non_replay = m.description.contains("[Non-Replayable Scene]");
                             let desc = if m.description.is_empty() {
-                                format!("Async stream & launch mission script 0x{:08X}", m.script_hash)
+                                if is_ft {
+                                    format!(
+                                        "[Free-Roam Tutorial] Seamless in-world tutorial trigger [0x{:08X}]",
+                                        m.script_hash
+                                    )
+                                } else {
+                                    format!(
+                                        "Async stream & launch mission script 0x{:08X}",
+                                        m.script_hash
+                                    )
+                                }
+                            } else if is_ft && !m.description.contains("[Free-Roam Tutorial]") {
+                                format!(
+                                    "[Free-Roam Tutorial] {} [0x{:08X}]",
+                                    m.description, m.script_hash
+                                )
                             } else {
                                 format!("{} [0x{:08X}]", m.description, m.script_hash)
                             };
-                            items.push(MenuItem::option(
+                            let mut item = MenuItem::option(
                                 &format!("[{}] {}", m.chapter, m.name),
                                 Action::LaunchCatalogMission(orig_idx),
                                 &desc,
                                 true,
-                            ));
+                            );
+                            if is_ft {
+                                item = item.with_tag("Free-Roam");
+                            } else if is_non_replay {
+                                item = item.with_tag("Story Only");
+                            }
+                            items.push(item);
                         }
                     }
                 }
@@ -11472,6 +11914,7 @@ impl MenyooState {
                 ));
                 items.push(MenuItem::submenu("Studio Presets", SubmenuId::StudioPresets, "Golden Hour Mode, Geo-Fence Alert, Metro Local News & Panic Button", true));
                 items.push(MenuItem::submenu("Vision Hax", SubmenuId::VisionHax, "Night Vision, Thermal, Vice 80s Neon & Noir screen filters", true));
+                items.push(MenuItem::submenu("First-Person & Camera", SubmenuId::PlayerControls, "First-Person POV, Photo/Drone FreeCam, Live FOV & Vehicle Camera Auto-Center!", true));
                 items.push(MenuItem::submenu("HUD Options", SubmenuId::HudOptions, "FPS counter, Speedometer, Analogue Clock, Compass & Bars", true));
                 items.push(MenuItem::submenu("Host Engine Tools", SubmenuId::EngineTools, "Frame Cap, Memory Scanner, RVA Inspector & Capture", true));
                 items.push(MenuItem::option("Fix / Re-Enable World Prompts", Action::FixWorldPrompts, "Restores broken Greet/Taunt/Safe/Cashier prompts, clears stuck tasks & disables hidden Ignore/Freeze flags!", true));
@@ -11898,7 +12341,7 @@ impl MenyooState {
                     "Block ALL Game Input While Menu Open",
                     self.cfg.block_all_game_input_while_open,
                     Action::ToggleBlockAllGameInput,
-                    "When ON, blocks ALL game movement, camera, shooting, mouse & controller input while Menyoo is open (default OFF, persisted)!",
+                    "When ON, blocks ALL game movement, camera, shooting, mouse & controller input while Menyoo is open (default ON, persisted)!",
                     true,
                 ));
                 items.push(MenuItem::submenu("Themes", SubmenuId::SettingsThemes, "16 instant themes: Menyoo Classic Cyan, Vice & all 12 MAFINS themes", true));
@@ -12460,17 +12903,36 @@ impl MenyooState {
                 }
             }
             Action::AddStoryCash { amount, bank } => {
+                self.unlock_cash_caps = true;
+                self.sync_hook_loops();
                 if hook::enqueue(MainThreadCmd::AddStoryCash { amount, bank }) {
                     self.push_toast(
                         "Cash & Bank",
-                        if bank { "Family Savings" } else { "Pocket Cash" },
-                        &format!("Added +${amount} directly to Story Mode inventory!"),
+                        if bank { "Safe / Stash Bag" } else { "Pocket Cash" },
+                        &format!("Added +${amount} natively (cap unlocked & spendable)!"),
                         Duration::from_secs(4),
                         true,
                     );
                 } else {
                     self.push_toast("Cash & Bank", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
+            }
+            Action::ToggleUnlockCashCaps => {
+                let next = !(self.unlock_cash_caps || hook::cash_caps_unlocked());
+                self.unlock_cash_caps = next;
+                self.sync_hook_loops();
+                let _ = hook::enqueue(MainThreadCmd::SetUnlockCashCaps(next));
+                self.push_toast(
+                    "Cash & Bank",
+                    if next { "Cash Caps Unlocked ($2B)" } else { "Vanilla Cash Caps Restored" },
+                    if next {
+                        "Chapter 1 $15K/$20K limits raised to $2B — added money updates HUD & spends in all shops!"
+                    } else {
+                        "Restored original Chapter 1 vanilla cash limits."
+                    },
+                    Duration::from_secs(4),
+                    next,
+                );
             }
             Action::CycleCashAccount => {
                 self.cash_account_idx = if dir < 0 {
@@ -12483,14 +12945,16 @@ impl MenyooState {
                 let acct = self.cash_account_idx % 3;
                 let acct_lbl = match acct {
                     0 => "Pocket Cash",
-                    1 => "Wallet Cash",
-                    _ => "Bank / Family Savings",
+                    1 => "Wallet / ATM Account",
+                    _ => "Safe / Stash Bag",
                 };
+                self.unlock_cash_caps = true;
+                self.sync_hook_loops();
                 if hook::enqueue(MainThreadCmd::AddStoryCashAccount { amount, account: acct }) {
                     self.push_toast(
                         "Cash & Bank",
                         acct_lbl,
-                        &format!("Added +${amount} directly to {acct_lbl} (Ch1 cap bypass)!"),
+                        &format!("Added +${amount} natively to {acct_lbl} ($2B cap unlocked)!"),
                         Duration::from_secs(4),
                         true,
                     );
@@ -12502,14 +12966,14 @@ impl MenyooState {
                 let acct = self.cash_account_idx % 3;
                 let acct_lbl = match acct {
                     0 => "Pocket Cash",
-                    1 => "Wallet Cash",
-                    _ => "Bank / Family Savings",
+                    1 => "Wallet / ATM Account",
+                    _ => "Safe / Stash Bag",
                 };
                 if hook::enqueue(MainThreadCmd::RemoveStoryCashAccount { amount, account: acct }) {
                     self.push_toast(
                         "Cash & Bank",
                         acct_lbl,
-                        &format!("Removed -${amount} from {acct_lbl} (clamped >= $0)!"),
+                        &format!("Removed -${amount} natively from {acct_lbl} (clamped >= $0)!"),
                         Duration::from_secs(4),
                         true,
                     );
@@ -12521,8 +12985,8 @@ impl MenyooState {
                 let acct = self.cash_account_idx % 3;
                 let acct_lbl = match acct {
                     0 => "Pocket Cash",
-                    1 => "Wallet Cash",
-                    _ => "Bank / Family Savings",
+                    1 => "Wallet / ATM Account",
+                    _ => "Safe / Stash Bag",
                 };
                 if hook::enqueue(MainThreadCmd::SetStoryCashAccount { amount: 0, account: acct }) {
                     self.push_toast(
@@ -14236,10 +14700,11 @@ impl MenyooState {
             }
             Action::SaveStartupPreset => {
                 let preset = self.capture_startup_preset();
-                if !self.cfg.startup_preset_auto_apply {
-                    self.cfg.startup_preset_auto_apply = true;
-                    let _ = self.cfg.save(&self.stuff_dir);
-                }
+                self.cfg.startup_preset_auto_apply = true;
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.active_startup_preset = Some(preset.clone());
+                self.startup_preset_seen_ped_seq = hook::local_ped_swap_seq();
+                hook::set_startup_preset_watch_ped_swap(true);
                 match preset.save(&self.stuff_dir) {
                     Ok(_) => self.push_toast(
                         "Startup Preset",
@@ -14294,6 +14759,10 @@ impl MenyooState {
             }
             Action::ClearStartupPreset => {
                 let removed = StartupPreset::clear(&self.stuff_dir);
+                self.active_startup_preset = None;
+                self.startup_preset_settle_at = None;
+                hook::set_startup_preset_veh_spec(None);
+                hook::set_startup_preset_watch_ped_swap(false);
                 self.push_toast(
                     "Startup Preset",
                     if removed { "Preset Cleared" } else { "Nothing Saved" },
@@ -16256,6 +16725,7 @@ impl MenyooState {
                 let (_, _, mus_w, _) =
                     hook::map_gym_level_to_morph(self.gym_fat_level, self.strength_level);
                 self.body_muscle = mus_w;
+                self.body_muscle_def = hook::map_gym_muscle_level_to_def(self.strength_level);
                 let _ = hook::enqueue(MainThreadCmd::SetGymFitnessLevels {
                     fat_lvl: self.gym_fat_level,
                     muscle_lvl: self.strength_level,
@@ -16308,6 +16778,7 @@ impl MenyooState {
                 let (fat_w, _, mus_w, _) = hook::map_gym_level_to_morph(3, 5);
                 self.body_fat = fat_w;
                 self.body_muscle = mus_w;
+                self.body_muscle_def = hook::map_gym_muscle_level_to_def(5);
                 let _ = hook::enqueue(MainThreadCmd::SetGymFitnessLevels {
                     fat_lvl: 3,
                     muscle_lvl: 5,
@@ -17623,6 +18094,13 @@ impl MenyooState {
                     muscle: self.body_muscle,
                 });
             }
+            Action::AdjustBodyMuscleDef => {
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                self.body_muscle_def =
+                    ((self.body_muscle_def + d as f32 * 0.10) * 20.0).round() / 20.0;
+                self.body_muscle_def = self.body_muscle_def.clamp(0.00, 1.50);
+                let _ = hook::enqueue(MainThreadCmd::SetBodyMuscleDefinition(self.body_muscle_def));
+            }
             Action::AdjustBodyPhysiqueScale => {
                 self.body_physique_scale =
                     ((self.body_physique_scale + step_dir as f32 * 0.05) * 20.0).round() / 20.0;
@@ -17645,23 +18123,25 @@ impl MenyooState {
                 );
             }
             Action::ApplyPhysiqueQuickPreset(kind) => {
-                let (lbl, fat, mus, sc) = match kind {
-                    0 => ("Slim / Lean", -0.55f32, 0.10f32, 1.00f32),
-                    1 => ("Athletic / Fit", -0.20, 0.45, 1.00),
-                    2 => ("Shredded / Ripped", -0.35, 0.75, 1.00),
-                    3 => ("Bodybuilder / Strong", 0.05, 0.90, 1.00),
-                    4 => ("Heavy / Stocky", 0.65, 0.15, 1.00),
-                    _ => ("Powerlifter / Broad", 0.45, 0.85, 1.02),
+                let (lbl, fat, mus, def, sc) = match kind {
+                    0 => ("Slim / Lean", -0.55f32, 0.10f32, 0.25f32, 1.00f32),
+                    1 => ("Athletic / Fit", -0.20, 0.45, 0.75, 1.00),
+                    2 => ("Shredded / Ripped", -0.35, 0.75, 1.00, 1.00),
+                    3 => ("Bodybuilder / Strong", 0.05, 0.90, 1.35, 1.00),
+                    4 => ("Heavy / Stocky", 0.65, 0.15, 0.15, 1.00),
+                    _ => ("Powerlifter / Broad", 0.45, 0.85, 1.10, 1.02),
                 };
                 self.body_fat = fat;
                 self.body_muscle = mus;
+                self.body_muscle_def = def;
                 self.body_physique_scale = sc;
+                let _ = hook::enqueue(MainThreadCmd::SetBodyMuscleDefinition(def));
                 let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle { fat, muscle: mus });
                 let _ = hook::enqueue(MainThreadCmd::SetPedPhysiqueScale(sc));
                 self.push_toast(
                     "Body Physique",
                     lbl,
-                    &format!("Fat {fat:+.2} | Muscle {mus:+.2} | Scale {sc:.2}x"),
+                    &format!("Fat {fat:+.2} | Muscle {mus:+.2} | Def {def:.2} | Scale {sc:.2}x"),
                     Duration::from_secs(3),
                     true,
                 );
@@ -17683,6 +18163,7 @@ impl MenyooState {
             Action::ResetBodyPhysique => {
                 self.body_fat = 0.0;
                 self.body_muscle = 0.0;
+                self.body_muscle_def = 0.0;
                 self.body_physique_scale = 1.0;
                 self.player_scale = 1.0;
                 for v in &mut self.body_morph_values {
@@ -18891,8 +19372,10 @@ impl MenyooState {
                 if let Some(hit) = self.global_search_hits.get(idx).cloned() {
                     self.global_search_active = false;
                     self.stack.clear();
-                    self.stack.push((SubmenuId::MainMenu, 0));
-                    self.current_sub = hit.sub;
+                    self.current_sub = SubmenuId::MainMenu;
+                    self.current_op = 0;
+                    // Route through `enter_sub` so submenu scanners, catalogs & status refreshes always run!
+                    self.enter_sub(hit.sub);
                     let items = self.build_items();
                     let exact = items
                         .iter()
@@ -19638,6 +20121,30 @@ impl MenyooState {
                     self.disable_cinematic_slowmo,
                 );
             }
+            Action::ToggleDisableVehCamAutoCenter => {
+                self.disable_veh_cam_autocenter = !self.disable_veh_cam_autocenter;
+                self.cfg.disable_veh_cam_autocenter = self.disable_veh_cam_autocenter;
+                self.sync_hook_loops();
+                let _ = hook::enqueue(MainThreadCmd::SetDisableVehCamAutoCenter(
+                    self.disable_veh_cam_autocenter,
+                ));
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Vehicle Camera",
+                    if self.disable_veh_cam_autocenter {
+                        "Auto-Center OFF"
+                    } else {
+                        "Auto-Center ON"
+                    },
+                    if self.disable_veh_cam_autocenter {
+                        "Vehicle camera auto-center disabled across cars, boats & aircraft (on-foot camera untouched)!"
+                    } else {
+                        "Restored native vehicle camera auto-centering."
+                    },
+                    Duration::from_secs(3),
+                    self.disable_veh_cam_autocenter,
+                );
+            }
             Action::ResetAllToVanilla => {
                 self.reset_all_to_vanilla();
             }
@@ -19684,6 +20191,12 @@ impl MenyooState {
         self.player_super_swim = false;
         self.player_no_ragdoll = false;
         self.player_no_hit_reactions = false;
+        self.player_leave_engine_on = false;
+        self.player_no_auto_holster = false;
+        self.player_no_melee_ko = false;
+        self.player_keep_props = false;
+        self.player_stealth_stance = false;
+        self.player_zero_g_ragdoll = false;
         self.player_seatbelt = false;
         self.player_invisible = false;
         self.player_auto_clean = false;
@@ -19707,6 +20220,7 @@ impl MenyooState {
         self.player_alpha = 255;
         self.body_fat = 0.0;
         self.body_muscle = 0.0;
+        self.body_muscle_def = 0.0;
         self.body_physique_scale = 1.0;
         self.body_height_cm = 180;
         self.lock_body_physique = false;
@@ -19727,6 +20241,8 @@ impl MenyooState {
         self.native_nightvision = false;
         self.native_thermalvision = false;
         self.disable_cinematic_slowmo = false;
+        self.disable_veh_cam_autocenter = false;
+        self.unlock_cash_caps = false;
         self.bullet_time_on_aim = false;
         self.timescale = 1.0;
         self.world_time_scale = 1.0;
@@ -19736,6 +20252,8 @@ impl MenyooState {
         // 3. Weapons & Fun Guns
         self.wep_inf_ammo = false;
         self.wep_no_reload = false;
+        self.wep_fast_reload = false;
+        self.wep_flashlight = false;
         self.wep_one_hit = false;
         self.wep_damage_mult = 1.0;
         self.wep_explosive = false;
@@ -19783,6 +20301,10 @@ impl MenyooState {
         self.veh_alpha = 255;
         self.veh_slam_z = 0.0;
         self.veh_max_speed = 0.0;
+        self.veh_radio_muted = false;
+        self.veh_locked = false;
+        self.veh_alarm_on = true;
+        self.veh_siren = false;
         self.disable_clone_key = false;
         self.disable_veh_tracker = false;
 
@@ -19818,12 +20340,18 @@ impl MenyooState {
         self.rainbo_peds_animals = false;
         self.rainbo_traffic_colors = false;
         self.rainbo_in_place_on = false;
+        self.chaos_master = false;
         self.chaos_street_vehs = false;
         self.chaos_npc_weapons = false;
         self.chaos_police_vehs = false;
         self.chaos_auto_mission = false;
         self.rel_locked = false;
         self.temp_locked = false;
+
+        self.active_startup_preset = None;
+        self.startup_preset_settle_at = None;
+        hook::set_startup_preset_veh_spec(None);
+        hook::set_startup_preset_watch_ped_swap(false);
 
         // 6. Push zeroed masks + master vanilla restore command to main thread!
         hook::set_loop_mask(0);
@@ -20379,12 +20907,17 @@ mod tests {
 
     #[test]
     fn startup_toast_disabled_keeps_overlay_completely_idle_on_launch() {
-        let dir = std::env::temp_dir().join("menyoo_startup_toast_off_test");
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_startup_toast_off_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp stuff dir");
         let mut cfg = MenyooConfig::default();
         cfg.startup_toast = false;
         cfg.save(&dir).expect("save cfg");
+        BRIDGE.overlay_active.store(false, Ordering::Release);
         let state = MenyooState::new_in_dir(dir.clone());
         assert!(!state.cfg.startup_toast);
         assert!(state.toasts.is_empty());
@@ -20395,7 +20928,11 @@ mod tests {
 
     #[test]
     fn stationary_mouse_never_steals_focus_and_ps_glyph_override_works() {
-        let dir = std::env::temp_dir().join("menyoo_mouse_ps_glyph_test");
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_mouse_ps_glyph_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let mut s = MenyooState::new_in_dir(dir.clone());
@@ -20432,6 +20969,7 @@ mod tests {
         s.cfg.controller_glyphs = 2; // Forced PlayStation
         BRIDGE.pad_kind.store(0, Ordering::Relaxed);
         assert!(s.use_playstation_glyphs());
+        s.close_menu();
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -20517,7 +21055,11 @@ mod tests {
         assert_eq!(filter_wardrobe_item_indices(&ward, "dress", 4, false, 0xFF, ""), vec![1]);
 
         // W8G: Ghost preview defaults strictly OFF and Wardrobe Stack Mode defaults strictly ON!
-        let dir = std::env::temp_dir().join("menyoo_wave8_defaults_test");
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_wave8_defaults_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let s = MenyooState::new_in_dir(dir.clone());
@@ -20529,7 +21071,11 @@ mod tests {
 
     #[test]
     fn wave9_saved_outfits_bookmarks_and_cinema_dolly_ui_actions() {
-        let dir = std::env::temp_dir().join("menyoo_wave9_ui_test");
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_wave9_ui_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let mut s = MenyooState::new_in_dir(dir.clone());
@@ -20806,6 +21352,9 @@ mod tests {
 
     #[test]
     fn v311_community_wave_global_search_unflinchable_take_outfit_and_gym_presets_test() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
         let dir = std::env::temp_dir().join(format!(
             "menyoo_v311_comm_wave_test_{}",
             std::process::id()
@@ -20939,7 +21488,14 @@ mod tests {
 
     #[test]
     fn v312_named_paints_input_block_slowmo_and_reset_all_to_vanilla() {
-        let dir = std::env::temp_dir().join("menyoo_v312_menu_test");
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
+        crate::config::set_block_all_game_input_while_open(true);
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v312_menu_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
 
@@ -20954,14 +21510,15 @@ mod tests {
 
         let mut s = MenyooState::new();
         s.stuff_dir = dir.clone();
-        // 2. Block ALL Game Input toggle syncs lock-free config atomic & persists.
+        // 2. Block ALL Game Input defaults ON and syncs lock-free config atomic & persists.
+        assert!(s.cfg.block_all_game_input_while_open);
+        assert!(crate::config::block_all_game_input_while_open());
+        s.execute(Action::ToggleBlockAllGameInput, 0);
         assert!(!s.cfg.block_all_game_input_while_open);
         assert!(!crate::config::block_all_game_input_while_open());
         s.execute(Action::ToggleBlockAllGameInput, 0);
         assert!(s.cfg.block_all_game_input_while_open);
         assert!(crate::config::block_all_game_input_while_open());
-        s.execute(Action::ToggleBlockAllGameInput, 0);
-        assert!(!crate::config::block_all_game_input_while_open());
 
         // 3. Disable Cinematic Slow-Mo toggle sets LOOP_EX_NO_CINEMATIC_SLOWMO.
         s.execute(Action::ToggleDisableCinematicSlowmo, 0);
@@ -21039,6 +21596,9 @@ mod tests {
 
     #[test]
     fn v313_rebind_dir0_cash_remover_coop_connecting_and_nightlife_hub() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
         let dir = std::env::temp_dir().join(format!("menyoo_v313_qa_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = MenyooState::new_in_dir(dir.clone());
@@ -21130,6 +21690,321 @@ mod tests {
         s.run_global_menu_search("VIP Nightlife");
         assert!(s.global_search_hits.iter().any(|h| h.label.contains("VIP Nightlife")));
 
+        s.close_menu();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v314_search_jump_runs_enter_sub_and_reset_vanilla_clears_all_overrides() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v314_menu_audit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir test dir");
+
+        // Save a custom vehicle preset on disk AFTER MenyooState is created so only `enter_sub(SavedVehicles)` loads it!
+        let mut s = MenyooState::new_in_dir(dir.clone());
+        s.open_menu();
+        assert!(s.saved_vehicles.is_empty());
+        let veh = trainer::SavedCustomVehicle {
+            name: "SearchJumpCar".into(),
+            hash64: 0x1122_3344_5566_7788,
+            model_name: "search_car".into(),
+            primary_rgb: [0, 200, 255],
+            secondary_rgb: [255, 0, 128],
+            paint_preset_idx: 0,
+            paint_ids: [0, 0, 0, 0],
+            mod_kit: 0,
+            mod_items: Vec::new(),
+            mod_bits_mask: 0,
+            dirt_level: 0.0,
+            invincible: false,
+            bulletproof_tires: false,
+            drift_mode: false,
+            power_mult: 1.0,
+            plate_text: "TEST1".into(),
+            window_tint: 0,
+            neon_enabled: false,
+            neon_rgb: [0, 200, 255],
+            neon_channels: 0,
+            extras_mask: 0,
+            gloss: 0.5,
+            livery: 0,
+            fuel_rate: 1.0,
+            driving_style: 0,
+            grip_mult: 1.0,
+            disable_clone_key: false,
+            disable_tracker: false,
+        };
+        trainer::save_custom_vehicle(&dir, &veh).expect("save custom vehicle");
+
+        // Jump via Global Menu Search straight into SavedVehicles -> MUST run `enter_sub` & refresh list!
+        s.run_global_menu_search("Save Current Vehicle");
+        let idx = s
+            .global_search_hits
+            .iter()
+            .position(|h| h.sub == SubmenuId::SavedVehicles)
+            .expect("global search finds SavedVehicles");
+        s.execute(Action::JumpToSearchResult(idx), 0);
+        assert_eq!(s.current_sub, SubmenuId::SavedVehicles);
+        assert!(
+            s.saved_vehicles.iter().any(|n| n == "SearchJumpCar"),
+            "JumpToSearchResult must invoke enter_sub() so submenu disk/catalog loaders execute!"
+        );
+
+        // ResetAllToVanilla clears ALL remaining player/weapon/vehicle/chaos flags cleanly!
+        s.player_leave_engine_on = true;
+        s.player_no_auto_holster = true;
+        s.player_no_melee_ko = true;
+        s.player_keep_props = true;
+        s.player_stealth_stance = true;
+        s.player_zero_g_ragdoll = true;
+        s.chaos_master = true;
+        s.wep_fast_reload = true;
+        s.wep_flashlight = true;
+        s.veh_radio_muted = true;
+        s.veh_locked = true;
+        s.veh_alarm_on = false;
+        s.veh_siren = true;
+
+        s.execute(Action::ResetAllToVanilla, 0);
+        assert!(!s.player_leave_engine_on && !s.player_no_auto_holster && !s.player_no_melee_ko);
+        assert!(!s.player_keep_props && !s.player_stealth_stance && !s.player_zero_g_ragdoll);
+        assert!(!s.chaos_master && !s.wep_fast_reload && !s.wep_flashlight);
+        assert!(!s.veh_radio_muted && !s.veh_locked && s.veh_alarm_on && !s.veh_siren);
+
+        // 3. No Vehicle Camera Auto-Center toggle lives in VehicleOptions + PlayerControls,
+        //    sets LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER, persists, indexes in Global Search, and clears on Vanilla Reset!
+        s.enter_sub(SubmenuId::VehicleOptions);
+        assert!(
+            s.build_items()
+                .iter()
+                .any(|it| it.label == "No Vehicle Camera Auto-Center")
+        );
+        s.enter_sub(SubmenuId::PlayerControls);
+        assert!(
+            s.build_items()
+                .iter()
+                .any(|it| it.label == "No Vehicle Camera Auto-Center")
+        );
+        s.execute(Action::ToggleDisableVehCamAutoCenter, 0);
+        assert!(s.disable_veh_cam_autocenter && s.cfg.disable_veh_cam_autocenter);
+        assert_ne!(
+            hook::active_loop_mask_ex() & hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER,
+            0
+        );
+        s.run_global_menu_search("Vehicle Camera Auto-Center");
+        assert!(
+            s.global_search_hits
+                .iter()
+                .any(|h| h.label == "No Vehicle Camera Auto-Center")
+        );
+        s.execute(Action::ResetAllToVanilla, 0);
+        assert!(!s.disable_veh_cam_autocenter);
+        assert_eq!(
+            hook::active_loop_mask_ex() & hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER,
+            0
+        );
+
+        // 4. Mission Launcher cleanly badges seamless Free-Roam tutorials & non-replayable scenes!
+        s.mission_catalog.push(crate::names::MissionCatalogEntry {
+            chapter: "Chapter 1".into(),
+            name: "Shop Intro".into(),
+            description: "[Free-Roam Tutorial] Visit the local shop.".into(),
+            script_hash: 0x1111_0001,
+        });
+        s.mission_catalog.push(crate::names::MissionCatalogEntry {
+            chapter: "Chapter 2".into(),
+            name: "FT_CUSTOM_TUTORIAL".into(),
+            description: String::new(),
+            script_hash: 0x1111_0002,
+        });
+        s.mission_catalog.push(crate::names::MissionCatalogEntry {
+            chapter: "Chapter 3".into(),
+            name: "Story Scene".into(),
+            description: "[Non-Replayable Scene] Narrative interlude.".into(),
+            script_hash: 0x1111_0003,
+        });
+        s.rebuild_mission_filter();
+        s.enter_sub(SubmenuId::MissionLauncher);
+        let m_items = s.build_items();
+        let ft1 = m_items
+            .iter()
+            .find(|it| it.label.contains("Shop Intro"))
+            .expect("ft1 row");
+        assert!(matches!(&ft1.right, ItemRight::Tag(t) if t == "Free-Roam"));
+        let ft2 = m_items
+            .iter()
+            .find(|it| it.label.contains("FT_CUSTOM_TUTORIAL"))
+            .expect("ft2 row");
+        assert!(matches!(&ft2.right, ItemRight::Tag(t) if t == "Free-Roam"));
+        assert!(ft2.description.contains("[Free-Roam Tutorial]"));
+        let nr = m_items
+            .iter()
+            .find(|it| it.label.contains("Story Scene"))
+            .expect("non-replay row");
+        assert!(matches!(&nr.right, ItemRight::Tag(t) if t == "Story Only"));
+
+        // 5. Expanded StartupPreset captures & restores body physique, 6 ped flags, weapon/vehicle/world toggles
+        //    and persists `auto_apply = true` to menyooConfig.ini immediately on save!
+        s.body_fat = -0.35;
+        s.body_muscle = 0.85;
+        s.body_physique_scale = 1.04;
+        s.lock_body_physique = true;
+        s.player_leave_engine_on = true;
+        s.player_no_auto_holster = true;
+        s.player_no_melee_ko = true;
+        s.player_keep_props = true;
+        s.player_stealth_stance = true;
+        s.player_zero_g_ragdoll = true;
+        s.player_no_open_carry_panic = true;
+        s.player_one_shot_npcs = true;
+        s.wep_damage_mult = 25.0;
+        s.wep_explosive_melee = true;
+        s.wep_aimbot = true;
+        s.wep_triggerbot = true;
+        s.veh_horn_boost = true;
+        s.veh_car_jump = true;
+        s.veh_super_brake = true;
+        s.veh_drive_on_water = true;
+        s.veh_max_speed = 180.0;
+        s.veh_slam_z = -0.20;
+        s.veh_radio_muted = true;
+        s.auto_tp_waypoint = true;
+        s.world_gravity = 0.65;
+        s.world_time_scale = 0.50;
+        s.sea_level_offset = 6.0;
+        s.disable_veh_cam_autocenter = true;
+        s.cfg.startup_preset_auto_apply = false;
+        s.execute(Action::SaveStartupPreset, 0);
+        assert!(s.cfg.startup_preset_auto_apply);
+        assert!(MenyooConfig::load(&dir).startup_preset_auto_apply);
+
+        let loaded_p = StartupPreset::load(&dir).expect("startup_preset.ini saved");
+        let mut fresh = MenyooState::new_in_dir(dir.clone());
+        fresh.apply_startup_preset(&loaded_p, true);
+        assert!((fresh.body_fat + 0.35).abs() < 1e-2 && (fresh.body_muscle - 0.85).abs() < 1e-2);
+        assert!(fresh.lock_body_physique && fresh.player_leave_engine_on && fresh.player_no_auto_holster);
+        assert!(fresh.player_no_melee_ko && fresh.player_keep_props && fresh.player_stealth_stance);
+        assert!(fresh.player_zero_g_ragdoll && fresh.player_no_open_carry_panic && fresh.player_one_shot_npcs);
+        assert!((fresh.wep_damage_mult - 25.0).abs() < 1e-2 && fresh.wep_explosive_melee && fresh.wep_aimbot && fresh.wep_triggerbot);
+        assert!(fresh.veh_horn_boost && fresh.veh_car_jump && fresh.veh_super_brake && fresh.veh_drive_on_water);
+        assert!((fresh.veh_max_speed - 180.0).abs() < 0.5 && (fresh.veh_slam_z + 0.20).abs() < 1e-2 && fresh.veh_radio_muted);
+        assert!(fresh.auto_tp_waypoint && (fresh.world_gravity - 0.65).abs() < 1e-2 && (fresh.world_time_scale - 0.50).abs() < 1e-2);
+        assert!((fresh.sea_level_offset - 6.0).abs() < 1e-2 && fresh.disable_veh_cam_autocenter);
+        assert!(fresh.active_startup_preset.is_some());
+        fresh.execute(Action::ClearStartupPreset, 0);
+        assert!(fresh.active_startup_preset.is_none());
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
+
+        s.close_menu();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v314_clickable_animated_header_search_button() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = MenyooState::new();
+        s.cfg.mouse_support = true;
+        s.cfg.modern_ui = true;
+        s.open_menu();
+        assert!(s.search_btn_glint_at.is_some());
+        assert!(!s.search_btn_hovered);
+        assert!((s.search_btn_hover_t - 0.0).abs() < 1e-6);
+
+        // 1. Rect matches Modern, Classic & Shop Banner headers and clamps extreme menu_pos safely.
+        let (mx, my, mw, mh) = s.header_search_button_rect();
+        assert_eq!((mw, mh), (34, 34));
+        assert!(mx > 115 && mx + mw <= 1920 && my >= 16 && my + mh <= 1080);
+
+        s.cfg.modern_ui = false;
+        let (cx0, cy0, cw0, ch0) = s.header_search_button_rect();
+        assert_eq!((cx0, cw0, ch0), (mx, 34, 34));
+        assert_ne!(cy0, my);
+        s.current_sub = SubmenuId::VehicleCustoms;
+        s.cfg.category_banners = true;
+        let (_, cy_shop, _, _) = s.header_search_button_rect();
+        assert_eq!(cy_shop, cy0 - 22);
+
+        s.cfg.modern_ui = true;
+        s.cfg.menu_pos_x = 5.0;
+        let (clamped_x, _, _, _) = s.header_search_button_rect();
+        assert!(clamped_x + 34 <= 1920);
+        s.cfg.menu_pos_x = 0.0;
+
+        // 2. Hover eases search_btn_hover_t smoothly to 1.0 and settles to ZERO extra redraws!
+        s.search_btn_glint_at = None;
+        s.dirty = false;
+        let items_n = s.build_items().len().min(MENU_MAXOP);
+        let (bx, by, bw, bh) = s.header_search_button_rect_for(items_n);
+        s.handle_mouse(bx + bw / 2, by + bh / 2, false, false, 0);
+        assert!(s.search_btn_hovered);
+        assert!(s.dirty);
+
+        s.dirty = false;
+        s.step_ui_animations(0.05);
+        assert!(s.search_btn_hover_t > 0.3 && s.search_btn_hover_t < 0.6);
+        assert!(s.dirty);
+        for _ in 0..4 {
+            s.step_ui_animations(0.05);
+        }
+        assert!((s.search_btn_hover_t - 1.0).abs() < 1e-6);
+        s.dirty = false;
+        s.step_ui_animations(0.05);
+        assert!(!s.dirty, "settled hover animation must emit zero extra redraws");
+
+        // 3. Clicking inside header_search_button_rect opens GlobalMenuSearch from ANY submenu!
+        let prev_op = s.current_op;
+        s.handle_mouse(bx + bw / 2, by + bh / 2, true, false, 0);
+        assert!(s.search_btn_click_at.is_some());
+        assert_eq!(
+            s.text_prompt.as_ref().map(|p| p.kind),
+            Some(TextPromptKind::GlobalMenuSearch)
+        );
+        assert_eq!(s.current_op, prev_op, "header search click must not fall through to rows");
+
+        // 4. Closing menu resets all header search animation state cleanly!
+        s.close_menu();
+        assert!(!s.search_btn_hovered);
+        assert!((s.search_btn_hover_t - 0.0).abs() < 1e-6);
+        assert!(s.search_btn_click_at.is_none());
+        assert!(s.search_btn_glint_at.is_none());
+    }
+
+    #[test]
+    fn v315_cash_caps_toggle_and_account_row_lengths() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        hook::set_loop_mask(0);
+        hook::set_loop_mask_ex(0);
+        let mut s = MenyooState::new();
+        s.enter_sub(SubmenuId::CashEditor);
+        for acct in 0..3u8 {
+            s.cash_account_idx = acct;
+            let items = s.build_items();
+            for it in &items {
+                if !it.is_break {
+                    assert!(
+                        it.label.chars().count() <= 38,
+                        "CashEditor row '{}' ({} chars) exceeds 38-char safe budget",
+                        it.label,
+                        it.label.chars().count()
+                    );
+                }
+            }
+        }
+        assert!(!s.unlock_cash_caps);
+        s.execute(Action::ToggleUnlockCashCaps, 0);
+        assert!(s.unlock_cash_caps);
+        assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_UNLOCK_CASH_CAPS, 0);
+        let preset = s.capture_startup_preset();
+        assert!(preset.unlock_cash_caps);
+        s.reset_all_to_vanilla();
+        assert!(!s.unlock_cash_caps);
+        assert_eq!(hook::active_loop_mask_ex() & hook::LOOP_EX_UNLOCK_CASH_CAPS, 0);
     }
 }

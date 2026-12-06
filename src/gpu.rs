@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -97,6 +97,7 @@ pub fn release_device_resources(device_ptr: usize) {
     let mut guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().is_some_and(|s| s.device_ptr == device_ptr) {
         *guard = None;
+        SURFACE_READY_DEV.store(0, Ordering::Release);
     }
 }
 
@@ -503,15 +504,16 @@ impl Drop for GpuSurface {
 }
 
 static SURFACE: Mutex<Option<GpuSurface>> = Mutex::new(None);
+/// Lock-free mirror of the currently initialized `GpuSurface::device_ptr`, avoiding a redundant
+/// `SURFACE` mutex lock on every open-menu / HUD frame in `surface_needs_upload()`.
+static SURFACE_READY_DEV: AtomicUsize = AtomicUsize::new(0);
 
-/// Returns `true` if `GpuSurface` has not yet been created for `device` (e.g. first frame
-/// or after a game recreated its DX12 device) so the caller forces a fresh texture upload.
+/// Returns `true` if `GpuSurface` has not yet been created/initialized for `device` (e.g. first
+/// frame or after a game recreated its DX12 device) so the caller forces a fresh texture upload.
+#[inline]
 pub(crate) fn surface_needs_upload(device: &ID3D12Device) -> bool {
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
-    let guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .is_none_or(|s| s.device_ptr != dev_ptr || !s.initialized)
+    dev_ptr == 0 || SURFACE_READY_DEV.load(Ordering::Acquire) != dev_ptr
 }
 
 /// Clamps an optional dirty rect `[x0, y0, x1, y1]` to canvas bounds and computes the
@@ -700,6 +702,7 @@ pub(crate) fn record_overlay_rect(
     let dev_ptr = windows::core::Interface::as_raw(device) as usize;
     let mut guard = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().is_none_or(|s| s.device_ptr != dev_ptr) {
+        SURFACE_READY_DEV.store(0, Ordering::Release);
         *guard = match GpuSurface::create(device) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -802,6 +805,7 @@ pub(crate) fn record_overlay_rect(
 
         s.frame_idx = s.frame_idx.wrapping_add(1);
         s.initialized = true;
+        SURFACE_READY_DEV.store(dev_ptr, Ordering::Release);
     }
 
     let _ = (format, size);

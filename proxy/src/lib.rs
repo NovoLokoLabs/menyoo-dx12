@@ -39,7 +39,9 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, SetLastError, WPARAM,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleA, GetModuleHandleW,
     GetProcAddress, LoadLibraryW,
@@ -1526,6 +1528,8 @@ fn maybe_run_proxy_verify(base: usize) {
     let _ = std::fs::write(dir.join("proxy_verify.txt"), report);
 }
 
+
+
 fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void, hwnd: HWND) {
     // Only attach to DirectX 12 swapchains whose `pDevice` is a DIRECT `ID3D12CommandQueue`
     // (leaves D3D11/D3D10/compute/copy callers 100% untouched!).
@@ -1801,7 +1805,9 @@ fn transition_barrier(
 
 fn composite_on_swapchain(sc_raw: *mut c_void) -> bool {
     menyoo_dx12::note_present_frame();
-    if !FIRST_PRESENT_LOGGED.swap(true, Ordering::Relaxed) {
+    if !FIRST_PRESENT_LOGGED.load(Ordering::Relaxed)
+        && !FIRST_PRESENT_LOGGED.swap(true, Ordering::AcqRel)
+    {
         // Re-scan lazily loaded input DLLs (e.g. SDL3.dll / SDL2.dll loaded after DXGI attach).
         scan_late_input_modules_and_log();
         proxy_log("[Menyoo DX12] SwapChain Present active — overlay ready! Press your open key (default F7) or RB + D-Pad Left.");
@@ -2004,7 +2010,11 @@ fn composite_on_swapchain(sc_raw: *mut c_void) -> bool {
 fn pace_fps_cap() {
     let cap = menyoo_dx12::fps_cap();
     if cap == 0 {
-        LAST_FRAME_END.with(|c| c.set(None));
+        LAST_FRAME_END.with(|c| {
+            if c.get().is_some() {
+                c.set(None);
+            }
+        });
         return;
     }
     let target = Duration::from_nanos(1_000_000_000 / u64::from(cap.max(1)));
@@ -2255,6 +2265,9 @@ fn clear_all_swallowed_input_bitmaps() {
     for slot in &SDL_PAD_MASKS {
         slot.store(0, Ordering::Relaxed);
     }
+    for ts in &SDL_PAD_LAST_SEEN_MS {
+        ts.store(0, Ordering::Relaxed);
+    }
 }
 
 fn orig_wndprocs() -> &'static Mutex<HashMap<usize, isize>> {
@@ -2270,6 +2283,7 @@ fn remove_wndproc_entry(hwnd_key: usize) -> isize {
         let fast = FAST_WNDPROC_FN.load(Ordering::Relaxed) as isize;
         FAST_WNDPROC_HWND.store(0, Ordering::Release);
         FAST_WNDPROC_FN.store(0, Ordering::Relaxed);
+        menyoo_dx12::set_swapchain_hwnd(0);
         if prev == 0 {
             prev = fast;
         }
@@ -2288,6 +2302,7 @@ fn install_wheel_subclass(hwnd: HWND) {
     let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proxy_wndproc as *const () as isize) };
     if prev != 0 {
         map.insert(key, prev);
+        menyoo_dx12::set_swapchain_hwnd(key);
         if FAST_WNDPROC_HWND.load(Ordering::Relaxed) == 0 {
             FAST_WNDPROC_FN.store(prev as usize, Ordering::Relaxed);
             FAST_WNDPROC_HWND.store(key, Ordering::Release);
@@ -2351,12 +2366,10 @@ unsafe extern "system" fn proxy_wndproc(
         menyoo_dx12::notify_focus_lost();
     }
 
-    if msg == WM_MOUSEWHEEL {
+    if msg == WM_MOUSEWHEEL && menyoo_dx12::is_open() {
         let delta = ((wparam >> 16) as u16) as i16 as i32;
         menyoo_dx12::notify_mouse_wheel(delta);
-        if menyoo_dx12::is_open() {
-            return 0;
-        }
+        return 0;
     }
     if let Some((btn_bit, is_up)) = wndproc_mouse_btn_bit(msg, wparam) {
         if is_up {
@@ -2477,6 +2490,12 @@ static ORIG_XINPUT_1_3: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_1_3_EX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_HIDP_GET_USAGE_VALUE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_HIDP_GET_USAGES: AtomicUsize = AtomicUsize::new(0);
+static ORIG_HIDD_GET_ATTRIBUTES: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_READ_FILE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_OVERLAPPED_RESULT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_OVERLAPPED_RESULT_EX: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CLOSE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL3_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL2_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL3_GET_GAMEPAD_AXIS: AtomicUsize = AtomicUsize::new(0);
@@ -2503,18 +2522,28 @@ static SDL_SWALLOWED_JOY_BTNS: AtomicU64 = AtomicU64::new(0);
 /// Tracks whether a non-centered `SDL_EVENT_JOYSTICK_HAT_MOTION` was swallowed so centered (`0`)
 /// releases for hats held BEFORE menu open still pass through cleanly!
 static SDL_SWALLOWED_JOY_HAT: AtomicBool = AtomicBool::new(false);
-/// Lock-free 4-slot per-handle SDL gamepad button state table so hosts polling multiple SDL
-/// controllers never flip-flop `HOST_SDL_BUTTONS` on/off at 60 Hz!
+/// Lock-free 4-slot per-handle SDL gamepad button state table with 1 s stale-handle recycling so
+/// hosts polling multiple SDL controllers (or BT sleep/wake reconnecting with new `SDL_Gamepad*`
+/// pointers) never exhaust slots or flip-flop `HOST_SDL_BUTTONS`!
 static SDL_PAD_HANDLES: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SDL_PAD_MASKS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static SDL_PAD_LAST_SEEN_MS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PROXY_EPOCH: OnceLock<Instant> = OnceLock::new();
+const SDL_PAD_HANDLE_STALE_MS: u64 = 1000;
+
+#[inline]
+fn proxy_monotonic_ms() -> u64 {
+    (PROXY_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
 
 /// Lock-free deduplication table of PE module bases whose IATs have already been patched.
 static HOOKED_MODULE_BASES: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
 /// Bitmask of `IatHookTarget` entries patched via PE IAT (safe to update in `DllMain`).
-static HOOKED_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOKED_TARGET_BITS: AtomicU64 = AtomicU64::new(0);
 /// Bitmask of `IatHookTarget` entries intercepted dynamically via `hook_get_proc_address`.
-static DYNAMIC_HOOK_BITS: AtomicU32 = AtomicU32::new(0);
-static LAST_LOGGED_HOOK_BITS: AtomicU64 = AtomicU64::new(0);
+static DYNAMIC_HOOK_BITS: AtomicU64 = AtomicU64::new(0);
+static LAST_LOGGED_IAT_BITS: AtomicU64 = AtomicU64::new(0);
+static LAST_LOGGED_DYN_BITS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Per-thread shadow copy of SDL's keyboard state array used ONLY when menu/capture is open
@@ -2550,6 +2579,42 @@ type HidPGetUsagesFn = unsafe extern "system" fn(
     *mut u8,
     u32,
 ) -> i32;
+#[repr(C)]
+struct HidDAttributes {
+    size: u32,
+    vendor_id: u16,
+    product_id: u16,
+    version_number: u16,
+}
+#[repr(C)]
+struct WinOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset_or_ptr: u64,
+    h_event: *mut c_void,
+}
+type HidDGetAttributesFn = unsafe extern "system" fn(*mut c_void, *mut HidDAttributes) -> u8;
+type CreateFileWFn = unsafe extern "system" fn(
+    *const u16,
+    u32,
+    u32,
+    *const c_void,
+    u32,
+    u32,
+    *mut c_void,
+) -> *mut c_void;
+type ReadFileFn = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *mut u32,
+    *mut WinOverlapped,
+) -> i32;
+type GetOverlappedResultFn =
+    unsafe extern "system" fn(*mut c_void, *mut WinOverlapped, *mut u32, i32) -> i32;
+type GetOverlappedResultExFn =
+    unsafe extern "system" fn(*mut c_void, *mut WinOverlapped, *mut u32, u32, i32) -> i32;
+type CloseHandleFn = unsafe extern "system" fn(*mut c_void) -> i32;
 type SdlGetGamepadButtonFn = unsafe extern "C" fn(*mut c_void, i32) -> u8;
 type SdlGetGamepadAxisFn = unsafe extern "C" fn(*mut c_void, i32) -> i16;
 type SdlGetJoystickHatFn = unsafe extern "C" fn(*mut c_void, i32) -> u8;
@@ -2588,6 +2653,7 @@ const SDL_EVENT_JOYSTICK_AXIS_MOTION: u32 = 0x600;
 const SDL_EVENT_JOYSTICK_HAT_MOTION: u32 = 0x602;
 const SDL_EVENT_JOYSTICK_BUTTON_DOWN: u32 = 0x603;
 const SDL_EVENT_JOYSTICK_BUTTON_UP: u32 = 0x604;
+const SDL_EVENT_JOYSTICK_REMOVED: u32 = 0x606;
 const SDL3_EVENT_GAMEPAD_AXIS_MOTION: u32 = 0x650;
 const SDL3_EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x651;
 const SDL3_EVENT_GAMEPAD_BUTTON_UP: u32 = 0x652;
@@ -2635,6 +2701,417 @@ enum SonyHidKind {
     None,
     DualSense,
     DualShock4,
+}
+
+impl SonyHidKind {
+    #[inline]
+    const fn to_u32(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::DualSense => 1,
+            Self::DualShock4 => 2,
+        }
+    }
+
+    #[inline]
+    const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::DualSense,
+            2 => Self::DualShock4,
+            _ => Self::None,
+        }
+    }
+}
+
+#[inline]
+fn classify_sony_vid_pid(vid: u32, pid: u32) -> SonyHidKind {
+    if vid != SONY_VID {
+        return SonyHidKind::None;
+    }
+    match pid {
+        0x0CE6 | 0x0DF2 => SonyHidKind::DualSense,
+        0x05C4 | 0x09CC | 0x0BA0 => SonyHidKind::DualShock4,
+        // Never guess DualSense layout on unknown Sony PIDs (e.g. PS3/PSVR/adapters)
+        // whose button/hat byte offsets differ and could decode `0x00` as D-Pad Up!
+        _ => SonyHidKind::None,
+    }
+}
+
+const SLOT_EMPTY: u32 = 0;
+const SLOT_LOCKED: u32 = 1;
+const SLOT_LIVE: u32 = 2;
+
+const SONY_HID_HANDLE_SLOTS: usize = 8;
+const PENDING_HID_OVERLAPPED_SLOTS: usize = 16;
+
+struct SonyHidHandleSlot {
+    state: AtomicU32,
+    handle: AtomicUsize,
+    kind: AtomicU32,
+}
+
+impl SonyHidHandleSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU32::new(SLOT_EMPTY),
+            handle: AtomicUsize::new(0),
+            kind: AtomicU32::new(0),
+        }
+    }
+}
+
+struct PendingHidOverlappedSlot {
+    state: AtomicU32,
+    overlapped: AtomicUsize,
+    h_file: AtomicUsize,
+    buf: AtomicUsize,
+    cap: AtomicUsize,
+    kind: AtomicU32,
+}
+
+impl PendingHidOverlappedSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU32::new(SLOT_EMPTY),
+            overlapped: AtomicUsize::new(0),
+            h_file: AtomicUsize::new(0),
+            buf: AtomicUsize::new(0),
+            cap: AtomicUsize::new(0),
+            kind: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Lock-free 8-slot registry of open Sony DualSense / DualShock 4 direct Win32 HID handles.
+/// Fast-path `< 1 ns` bypass (`SONY_HID_HANDLE_COUNT == 0`) guarantees zero overhead for all
+/// non-HID disk/pipe I/O and is 100% safe to call from any thread without touching `GetLastError`.
+static SONY_HID_HANDLES: [SonyHidHandleSlot; SONY_HID_HANDLE_SLOTS] =
+    [const { SonyHidHandleSlot::new() }; SONY_HID_HANDLE_SLOTS];
+static SONY_HID_HANDLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free 16-slot registry of in-flight async `OVERLAPPED` `ReadFile` calls on Sony HID handles.
+static PENDING_HID_OVERLAPPED: [PendingHidOverlappedSlot; PENDING_HID_OVERLAPPED_SLOTS] =
+    [const { PendingHidOverlappedSlot::new() }; PENDING_HID_OVERLAPPED_SLOTS];
+static PENDING_HID_OVERLAPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING_HID_EVICT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+fn register_sony_hid_handle(h: usize, kind: SonyHidKind) {
+    if h == 0 || h == usize::MAX || kind == SonyHidKind::None {
+        return;
+    }
+    let kind_u32 = kind.to_u32();
+    // Pass 1: idempotent update if this handle is already registered (e.g. CreateFileW + HidD_GetAttributes).
+    for slot in &SONY_HID_HANDLES {
+        if slot.state.load(Ordering::Acquire) == SLOT_LIVE
+            && slot.handle.load(Ordering::Relaxed) == h
+            && slot
+                .state
+                .compare_exchange(SLOT_LIVE, SLOT_LOCKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let matched = slot.handle.load(Ordering::Relaxed) == h;
+            if matched {
+                slot.kind.store(kind_u32, Ordering::Relaxed);
+            }
+            slot.state.store(SLOT_LIVE, Ordering::Release);
+            if matched {
+                return;
+            }
+        }
+    }
+    // Pass 2: claim an empty slot cleanly.
+    for slot in &SONY_HID_HANDLES {
+        if slot.state.load(Ordering::Relaxed) == SLOT_EMPTY
+            && slot
+                .state
+                .compare_exchange(SLOT_EMPTY, SLOT_LOCKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            slot.handle.store(h, Ordering::Relaxed);
+            slot.kind.store(kind_u32, Ordering::Relaxed);
+            slot.state.store(SLOT_LIVE, Ordering::Release);
+            SONY_HID_HANDLE_COUNT.fetch_add(1, Ordering::Release);
+            return;
+        }
+    }
+}
+
+#[inline]
+fn lookup_sony_hid_handle(h: usize) -> SonyHidKind {
+    if h == 0 || h == usize::MAX || SONY_HID_HANDLE_COUNT.load(Ordering::Acquire) == 0 {
+        return SonyHidKind::None;
+    }
+    for slot in &SONY_HID_HANDLES {
+        if slot.state.load(Ordering::Acquire) == SLOT_LIVE {
+            let sh = slot.handle.load(Ordering::Relaxed);
+            if sh == h {
+                let sk = slot.kind.load(Ordering::Relaxed);
+                if slot.state.load(Ordering::Acquire) == SLOT_LIVE
+                    && slot.handle.load(Ordering::Relaxed) == h
+                {
+                    return SonyHidKind::from_u32(sk);
+                }
+            }
+        }
+    }
+    SonyHidKind::None
+}
+
+fn unregister_sony_hid_handle(h: usize) {
+    if h == 0 || h == usize::MAX {
+        return;
+    }
+    if SONY_HID_HANDLE_COUNT.load(Ordering::Acquire) != 0 {
+        for slot in &SONY_HID_HANDLES {
+            if slot.state.load(Ordering::Acquire) == SLOT_LIVE
+                && slot.handle.load(Ordering::Relaxed) == h
+                && slot
+                    .state
+                    .compare_exchange(SLOT_LIVE, SLOT_LOCKED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if slot.handle.load(Ordering::Relaxed) == h {
+                    slot.handle.store(0, Ordering::Relaxed);
+                    slot.kind.store(0, Ordering::Relaxed);
+                    slot.state.store(SLOT_EMPTY, Ordering::Release);
+                    SONY_HID_HANDLE_COUNT.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                } else {
+                    slot.state.store(SLOT_LIVE, Ordering::Release);
+                }
+            }
+        }
+    }
+    purge_pending_hid_for_handle(h);
+}
+
+fn stash_pending_hid_overlapped(
+    overlapped: usize,
+    h_file: usize,
+    buf: usize,
+    cap: usize,
+    kind: SonyHidKind,
+) {
+    if overlapped == 0 || buf == 0 || cap == 0 || kind == SonyHidKind::None {
+        return;
+    }
+    let kind_u32 = kind.to_u32();
+    // Pass 1: reuse existing slot for the same `OVERLAPPED*` address (standard caller reuse pattern).
+    for slot in &PENDING_HID_OVERLAPPED {
+        if slot.state.load(Ordering::Acquire) == SLOT_LIVE
+            && slot.overlapped.load(Ordering::Relaxed) == overlapped
+            && slot
+                .state
+                .compare_exchange(SLOT_LIVE, SLOT_LOCKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let matched = slot.overlapped.load(Ordering::Relaxed) == overlapped;
+            if matched {
+                slot.h_file.store(h_file, Ordering::Relaxed);
+                slot.buf.store(buf, Ordering::Relaxed);
+                slot.cap.store(cap, Ordering::Relaxed);
+                slot.kind.store(kind_u32, Ordering::Relaxed);
+            }
+            slot.state.store(SLOT_LIVE, Ordering::Release);
+            if matched {
+                return;
+            }
+        }
+    }
+    // Pass 2: claim an empty slot.
+    for slot in &PENDING_HID_OVERLAPPED {
+        if slot.state.load(Ordering::Relaxed) == SLOT_EMPTY
+            && slot
+                .state
+                .compare_exchange(SLOT_EMPTY, SLOT_LOCKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            slot.overlapped.store(overlapped, Ordering::Relaxed);
+            slot.h_file.store(h_file, Ordering::Relaxed);
+            slot.buf.store(buf, Ordering::Relaxed);
+            slot.cap.store(cap, Ordering::Relaxed);
+            slot.kind.store(kind_u32, Ordering::Relaxed);
+            slot.state.store(SLOT_LIVE, Ordering::Release);
+            PENDING_HID_OVERLAPPED_COUNT.fetch_add(1, Ordering::Release);
+            return;
+        }
+    }
+    // Pass 3: ring-evict one slot if all 16 were saturated so fresh HID reads are never dropped.
+    let idx = PENDING_HID_EVICT_CURSOR.fetch_add(1, Ordering::Relaxed) % PENDING_HID_OVERLAPPED_SLOTS;
+    let slot = &PENDING_HID_OVERLAPPED[idx];
+    if slot
+        .state
+        .compare_exchange(SLOT_LIVE, SLOT_LOCKED, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        slot.overlapped.store(overlapped, Ordering::Relaxed);
+        slot.h_file.store(h_file, Ordering::Relaxed);
+        slot.buf.store(buf, Ordering::Relaxed);
+        slot.cap.store(cap, Ordering::Relaxed);
+        slot.kind.store(kind_u32, Ordering::Relaxed);
+        slot.state.store(SLOT_LIVE, Ordering::Release);
+    }
+}
+
+fn take_pending_hid_overlapped(
+    overlapped: usize,
+    h_file: usize,
+) -> Option<(usize, usize, SonyHidKind)> {
+    if overlapped == 0 || PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for slot in &PENDING_HID_OVERLAPPED {
+        if slot.state.load(Ordering::Acquire) == SLOT_LIVE
+            && slot.overlapped.load(Ordering::Relaxed) == overlapped
+            && (h_file == 0 || slot.h_file.load(Ordering::Relaxed) == h_file)
+            && slot
+                .state
+                .compare_exchange(SLOT_LIVE, SLOT_LOCKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let matched = slot.overlapped.load(Ordering::Relaxed) == overlapped
+                && (h_file == 0 || slot.h_file.load(Ordering::Relaxed) == h_file);
+            if matched {
+                let buf = slot.buf.load(Ordering::Relaxed);
+                let cap = slot.cap.load(Ordering::Relaxed);
+                let kind = SonyHidKind::from_u32(slot.kind.load(Ordering::Relaxed));
+                slot.overlapped.store(0, Ordering::Relaxed);
+                slot.h_file.store(0, Ordering::Relaxed);
+                slot.buf.store(0, Ordering::Relaxed);
+                slot.cap.store(0, Ordering::Relaxed);
+                slot.kind.store(0, Ordering::Relaxed);
+                slot.state.store(SLOT_EMPTY, Ordering::Release);
+                PENDING_HID_OVERLAPPED_COUNT.fetch_sub(1, Ordering::AcqRel);
+                return Some((buf, cap, kind));
+            }
+            slot.state.store(SLOT_LIVE, Ordering::Release);
+        }
+    }
+    None
+}
+
+fn purge_pending_hid_for_handle(h_file: usize) {
+    if h_file == 0 || PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for slot in &PENDING_HID_OVERLAPPED {
+        if slot.state.load(Ordering::Acquire) == SLOT_LIVE
+            && slot.h_file.load(Ordering::Relaxed) == h_file
+            && slot
+                .state
+                .compare_exchange(SLOT_LIVE, SLOT_LOCKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            if slot.h_file.load(Ordering::Relaxed) == h_file {
+                slot.overlapped.store(0, Ordering::Relaxed);
+                slot.h_file.store(0, Ordering::Relaxed);
+                slot.buf.store(0, Ordering::Relaxed);
+                slot.cap.store(0, Ordering::Relaxed);
+                slot.kind.store(0, Ordering::Relaxed);
+                slot.state.store(SLOT_EMPTY, Ordering::Release);
+                PENDING_HID_OVERLAPPED_COUNT.fetch_sub(1, Ordering::AcqRel);
+            } else {
+                slot.state.store(SLOT_LIVE, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn reset_direct_hid_tracking_tables() {
+    for slot in &SONY_HID_HANDLES {
+        slot.handle.store(0, Ordering::Relaxed);
+        slot.kind.store(0, Ordering::Relaxed);
+        slot.state.store(SLOT_EMPTY, Ordering::Release);
+    }
+    SONY_HID_HANDLE_COUNT.store(0, Ordering::Release);
+    for slot in &PENDING_HID_OVERLAPPED {
+        slot.overlapped.store(0, Ordering::Relaxed);
+        slot.h_file.store(0, Ordering::Relaxed);
+        slot.buf.store(0, Ordering::Relaxed);
+        slot.cap.store(0, Ordering::Relaxed);
+        slot.kind.store(0, Ordering::Relaxed);
+        slot.state.store(SLOT_EMPTY, Ordering::Release);
+    }
+    PENDING_HID_OVERLAPPED_COUNT.store(0, Ordering::Release);
+}
+
+/// Ultra-fast zero-allocation classifier for Win32 `CreateFileW` HID device interface paths.
+/// Rejects 99.999% of normal files on the first 8 UTF-16 code units (`\\?\hid#`), then matches
+/// verified Sony DualSense (`0x0CE6`/`0x0DF2`) and DualShock 4 (`0x05C4`/`0x09CC`/`0x0BA0`)
+/// VID/PID substrings across both USB (`vid_054c&pid_0ce6`) and Bluetooth (`vid&0002054c_pid&0ce6`).
+unsafe fn classify_sony_hid_path_w(lp_file_name: *const u16) -> SonyHidKind {
+    if lp_file_name.is_null() {
+        return SonyHidKind::None;
+    }
+    const PREFIX: [u8; 8] = *b"\\\\?\\hid#";
+    for (i, &want) in PREFIX.iter().enumerate() {
+        let cu = unsafe { *lp_file_name.add(i) };
+        if cu == 0 || cu > 0x7F || (cu as u8).to_ascii_lowercase() != want {
+            return SonyHidKind::None;
+        }
+    }
+    let mut lower = [0u8; 256];
+    let mut len = 0usize;
+    while len < lower.len() {
+        let cu = unsafe { *lp_file_name.add(8 + len) };
+        if cu == 0 {
+            break;
+        }
+        lower[len] = if cu <= 0x7F {
+            (cu as u8).to_ascii_lowercase()
+        } else {
+            b'?'
+        };
+        len += 1;
+    }
+    let Ok(s) = std::str::from_utf8(&lower[..len]) else {
+        return SonyHidKind::None;
+    };
+    let has_sony_vid = s.contains("vid_054c")
+        || s.contains("vid&0002054c")
+        || s.contains("vid&0001054c")
+        || s.contains("054c_pid&");
+    if !has_sony_vid {
+        return SonyHidKind::None;
+    }
+    if s.contains("pid_0ce6")
+        || s.contains("pid&0ce6")
+        || s.contains("pid_0df2")
+        || s.contains("pid&0df2")
+    {
+        SonyHidKind::DualSense
+    } else if s.contains("pid_05c4")
+        || s.contains("pid&05c4")
+        || s.contains("pid_09cc")
+        || s.contains("pid&09cc")
+        || s.contains("pid_0ba0")
+        || s.contains("pid&0ba0")
+    {
+        SonyHidKind::DualShock4
+    } else {
+        SonyHidKind::None
+    }
+}
+
+/// Standard IEEE 802.3 CRC-32 seeded with Bluetooth HIDP `DATA | INPUT` header byte `0xA1`
+/// over `report[0..74]` for Sony DualSense (`0x31`, 78 B) & DualShock 4 (`0x11`, 78 B) BT reports.
+#[inline]
+fn crc32_ieee_step(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc
+}
+
+#[inline]
+fn sony_bt_hid_crc32(report_prefix: &[u8]) -> u32 {
+    let crc = crc32_ieee_step(0xFFFF_FFFF, &[0xA1]);
+    !crc32_ieee_step(crc, report_prefix)
 }
 
 static RAW_HID_DEV_CACHE: OnceLock<Mutex<HashMap<usize, SonyHidKind>>> = OnceLock::new();
@@ -2689,17 +3166,10 @@ fn classify_raw_hid_device(h_device: *mut c_void) -> SonyHidKind {
         };
         if ret != u32::MAX
             && info.dw_type == RIM_TYPEHID
-            && info.hid.dw_vendor_id == SONY_VID
             && info.hid.us_usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP
             && matches!(info.hid.us_usage, 0x04 | 0x05)
         {
-            kind = match info.hid.dw_product_id {
-                0x0CE6 | 0x0DF2 => SonyHidKind::DualSense,
-                0x05C4 | 0x09CC | 0x0BA0 => SonyHidKind::DualShock4,
-                // Never guess DualSense layout on unknown Sony PIDs (e.g. PS3/PSVR/adapters)
-                // whose button/hat byte offsets differ and could decode `0x00` as D-Pad Up!
-                _ => SonyHidKind::None,
-            };
+            kind = classify_sony_vid_pid(info.hid.dw_vendor_id, info.hid.dw_product_id);
         }
     }
     if let Ok(mut map) = cache.lock() {
@@ -2737,6 +3207,9 @@ struct SonyHidParsed {
     rt_i: usize,
     b0_i: usize,
     b1_i: usize,
+    b2_i: Option<usize>,
+    b2_btn_mask: u8,
+    has_bt_crc: bool,
 }
 
 /// Parses standard Sony PS5 DualSense & PS4 DualShock 4 USB / Bluetooth HID input reports.
@@ -2749,30 +3222,37 @@ fn parse_sony_hid_report(kind: SonyHidKind, report: &[u8]) -> Option<SonyHidPars
     if report.is_empty() {
         return None;
     }
-    let (lx_i, ly_i, lt_i, rt_i, b0_i, b1_i) = match (kind, report[0], report.len()) {
-        // DualSense USB (Report ID 0x01, 64B full report) vs BT short Report 0x01 zero-padded to 64B:
-        (SonyHidKind::DualSense, 0x01, 64) => {
-            let tail_all_zero = report[10..].iter().all(|&b| b == 0);
-            if tail_all_zero && (report[5] & 0x0F) <= 8 && report[8] == 0 && report[9] == 0 {
-                // Zero-padded Bluetooth short Report 0x01 (bytes 10..64 unused, b0 @ +5, LT/RT @ +8/+9)
-                (1, 2, 8, 9, 5, 6)
-            } else {
-                // Genuine DualSense USB 64B report (b0 @ +8, b1 @ +9, LT/RT @ +5/+6)
-                (1, 2, 5, 6, 8, 9)
+    let (lx_i, ly_i, lt_i, rt_i, b0_i, b1_i, b2_i, b2_btn_mask, has_bt_crc) =
+        match (kind, report[0], report.len()) {
+            // DualSense USB (Report ID 0x01, 64B full report) vs BT short Report 0x01 zero-padded to 64B:
+            (SonyHidKind::DualSense, 0x01, 64) => {
+                let tail_all_zero = report[10..].iter().all(|&b| b == 0);
+                if tail_all_zero && (report[5] & 0x0F) <= 8 && report[8] == 0 && report[9] == 0 {
+                    // Zero-padded Bluetooth short Report 0x01 (bytes 10..64 unused, b0 @ +5, b1 @ +6, b2 @ +7, LT/RT @ +8/+9)
+                    (1, 2, 8, 9, 5, 6, Some(7), 0x07, false)
+                } else {
+                    // Genuine DualSense USB 64B report (LT/RT @ +5/+6, b0 @ +8, b1 @ +9, b2 @ +10)
+                    (1, 2, 5, 6, 8, 9, Some(10), 0x07, false)
+                }
             }
-        }
-        // DualSense Bluetooth short mode (Report ID 0x01, 10B..63B or 78B max-report-size padded!)
-        (SonyHidKind::DualSense, 0x01, len) if len >= 10 => (1, 2, 8, 9, 5, 6),
-        // DualSense Bluetooth extended mode (Report ID 0x31, 78B; bit 1 of byte 1 = HID data flag)
-        (SonyHidKind::DualSense, 0x31, len) if len >= 12 && (report[1] & 0x02) != 0 => {
-            (2, 3, 6, 7, 9, 10)
-        }
-        // DualShock 4 USB (Report ID 0x01, 64B) & Bluetooth short mode (10B / 78B)
-        (SonyHidKind::DualShock4, 0x01, len) if len >= 10 => (1, 2, 8, 9, 5, 6),
-        // DualShock 4 Bluetooth extended mode (Report ID 0x11, 78B)
-        (SonyHidKind::DualShock4, 0x11, len) if len >= 12 => (3, 4, 10, 11, 7, 8),
-        _ => return None,
-    };
+            // DualSense Bluetooth short mode (Report ID 0x01, 10B..63B or 78B max-report-size padded!)
+            (SonyHidKind::DualSense, 0x01, len) if len >= 10 => {
+                (1, 2, 8, 9, 5, 6, Some(7), 0x07, false)
+            }
+            // DualSense Bluetooth extended mode (Report ID 0x31, 78B; bit 1 of byte 1 = HID data flag)
+            (SonyHidKind::DualSense, 0x31, len) if len >= 12 && (report[1] & 0x02) != 0 => {
+                (2, 3, 6, 7, 9, 10, Some(11), 0x07, len == 78)
+            }
+            // DualShock 4 USB (Report ID 0x01, 64B) & Bluetooth short mode (10B / 78B)
+            (SonyHidKind::DualShock4, 0x01, len) if len >= 10 => {
+                (1, 2, 8, 9, 5, 6, Some(7), 0x03, false)
+            }
+            // DualShock 4 Bluetooth extended mode (Report ID 0x11, 78B)
+            (SonyHidKind::DualShock4, 0x11, len) if len >= 12 => {
+                (3, 4, 10, 11, 7, 8, Some(9), 0x03, len == 78)
+            }
+            _ => return None,
+        };
     let rx_i = lx_i + 2;
     let ry_i = ly_i + 2;
     let b0 = report[b0_i];
@@ -2821,6 +3301,9 @@ fn parse_sony_hid_report(kind: SonyHidKind, report: &[u8]) -> Option<SonyHidPars
         rt_i,
         b0_i,
         b1_i,
+        b2_i,
+        b2_btn_mask,
+        has_bt_crc,
     })
 }
 
@@ -2937,10 +3420,14 @@ unsafe extern "system" fn hook_get_keyboard_state(lp_key_state: *mut u8) -> i32 
 
 /// Filters a single Sony DualSense / DualShock 4 HID input report in-place:
 /// - Always feeds unmasked live state to Menyoo's lock-free RawHID poller.
-/// - Modal capture: clears hat + all face/shoulder buttons (preserves L3/R3 & sticks/triggers).
-/// - Menu open: neutralizes D-Pad hat (`0x08`) AND clears Cross (`0x20`) + Circle (`0x40`),
+/// - `Block ALL` mode: centers sticks (`128`), zeroes triggers (`0`), neutralizes hat (`0x08`),
+///   and clears face/shoulder/system buttons (preserving DS4's 6-bit packet counter in `b2`).
+/// - Modal capture: clears hat + face/shoulder/system buttons (preserves L3/R3 & sticks/triggers).
+/// - Menu open (`Block ALL` OFF): neutralizes D-Pad hat (`0x08`) AND clears Cross (`0x20`) + Circle (`0x40`),
 ///   leaving Square (`0x10`), Triangle (`0x80`), L1/R1, L2/R2, sticks & triggers untouched!
 /// - Closed toggle-chord / post-close release latch: masks hat and any still-latched Cross/Circle.
+/// - Bluetooth extended reports (`0x31` / `0x11`, 78 B): whenever mutated, recomputes IEEE CRC-32
+///   over `[0xA1] + rep[0..74]` into `rep[74..78]` so strict Bluetooth readers never drop the packet!
 fn filter_sony_hid_report_in_place(kind: SonyHidKind, rep: &mut [u8]) {
     let Some(p) = parse_sony_hid_report(kind, rep) else {
         return;
@@ -2953,38 +3440,70 @@ fn filter_sony_hid_report_in_place(kind: SonyHidKind, rep: &mut [u8]) {
         p.ly,
         menyoo_dx12::PAD_KIND_PLAYSTATION,
     );
+    let mut mutated = false;
+    let mut set_byte = |buf: &mut [u8], idx: usize, val: u8| {
+        if buf[idx] != val {
+            buf[idx] = val;
+            mutated = true;
+        }
+    };
     if menyoo_dx12::blocks_game_all_analog_and_mouse() {
-        rep[p.lx_i] = 128;
-        rep[p.ly_i] = 128;
-        rep[p.rx_i] = 128;
-        rep[p.ry_i] = 128;
-        rep[p.lt_i] = 0;
-        rep[p.rt_i] = 0;
-        rep[p.b0_i] = 0x08;
-        rep[p.b1_i] = 0;
+        set_byte(rep, p.lx_i, 128);
+        set_byte(rep, p.ly_i, 128);
+        set_byte(rep, p.rx_i, 128);
+        set_byte(rep, p.ry_i, 128);
+        set_byte(rep, p.lt_i, 0);
+        set_byte(rep, p.rt_i, 0);
+        set_byte(rep, p.b0_i, 0x08);
+        set_byte(rep, p.b1_i, 0);
+        if let Some(b2_i) = p.b2_i {
+            let masked = rep[b2_i] & !p.b2_btn_mask;
+            set_byte(rep, b2_i, masked);
+        }
+    } else {
+        let block_capture = menyoo_dx12::blocks_game_pad_capture();
+        let menu_open = menyoo_dx12::is_open();
+        let block_dpad = menyoo_dx12::blocks_game_dpad();
+        let toggle_chord = (p.mask & (0x0800 | 0x0100)) == (0x0800 | 0x0100);
+        if block_capture {
+            set_byte(rep, p.b0_i, 0x08); // Neutral hat + clear Square/Cross/Circle/Triangle
+            let b1_masked = rep[p.b1_i] & 0xC0; // Preserve L3/R3, clear L1/R1/L2/R2/Create/Options
+            set_byte(rep, p.b1_i, b1_masked);
+            if let Some(b2_i) = p.b2_i {
+                let masked = rep[b2_i] & !p.b2_btn_mask;
+                set_byte(rep, b2_i, masked);
+            }
+        } else if menu_open {
+            // Neutral hat (0x08) + clear Cross (0x20) & Circle (0x40); keep Square (0x10) & Triangle (0x80)!
+            let b0_masked = (rep[p.b0_i] & 0x90) | 0x08;
+            set_byte(rep, p.b0_i, b0_masked);
+        } else {
+            let mut b0 = rep[p.b0_i];
+            if block_dpad || toggle_chord {
+                b0 = (b0 & 0xF0) | 0x08;
+            }
+            if (b0 & 0x20) != 0 && menyoo_dx12::blocks_game_sdl_gamepad_button(0) {
+                b0 &= !0x20;
+            }
+            if (b0 & 0x40) != 0 && menyoo_dx12::blocks_game_sdl_gamepad_button(1) {
+                b0 &= !0x40;
+            }
+            set_byte(rep, p.b0_i, b0);
+        }
+    }
+    if mutated && p.has_bt_crc && rep.len() >= 78 {
+        let crc = sony_bt_hid_crc32(&rep[..74]);
+        rep[74..78].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+#[inline]
+unsafe fn process_sony_direct_hid_report(kind: SonyHidKind, buf: *mut c_void, len: usize) {
+    if kind == SonyHidKind::None || buf.is_null() || len < 10 || !menyoo_dx12::enabled() {
         return;
     }
-    let block_capture = menyoo_dx12::blocks_game_pad_capture();
-    let menu_open = menyoo_dx12::is_open();
-    let block_dpad = menyoo_dx12::blocks_game_dpad();
-    let toggle_chord = (p.mask & (0x0800 | 0x0100)) == (0x0800 | 0x0100);
-    if block_capture {
-        rep[p.b0_i] = 0x08; // Neutral hat + clear Square/Cross/Circle/Triangle
-        rep[p.b1_i] &= 0xC0; // Preserve L3/R3, clear L1/R1/L2/R2/Create/Options
-    } else if menu_open {
-        // Neutral hat (0x08) + clear Cross (0x20) & Circle (0x40); keep Square (0x10) & Triangle (0x80)!
-        rep[p.b0_i] = (rep[p.b0_i] & 0x90) | 0x08;
-    } else {
-        if block_dpad || toggle_chord {
-            rep[p.b0_i] = (rep[p.b0_i] & 0xF0) | 0x08;
-        }
-        if (rep[p.b0_i] & 0x20) != 0 && menyoo_dx12::blocks_game_sdl_gamepad_button(0) {
-            rep[p.b0_i] &= !0x20;
-        }
-        if (rep[p.b0_i] & 0x40) != 0 && menyoo_dx12::blocks_game_sdl_gamepad_button(1) {
-            rep[p.b0_i] &= !0x40;
-        }
-    }
+    let rep = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, len) };
+    filter_sony_hid_report_in_place(kind, rep);
 }
 
 /// Shared in-place filter for a single `RAWINPUT` packet returned by `GetRawInputData` or
@@ -3363,18 +3882,277 @@ unsafe extern "system" fn hook_hidp_get_usages(
 }
 
 // ---------------------------------------------------------------------------
+// Direct Win32 HID (`HidD_GetAttributes` + `CreateFileW`/`ReadFile`/`OVERLAPPED`)
+// Intercepts hosts that read DualSense / DualShock 4 directly via Win32 HID I/O,
+// bypassing RawInput, XInput, WinMM, and SDL entirely.
+// ---------------------------------------------------------------------------
+
+const ERROR_IO_INCOMPLETE: u32 = 996;
+const ERROR_IO_PENDING: u32 = 997;
+const WIN32_WAIT_TIMEOUT: u32 = 258;
+const WIN32_WAIT_IO_COMPLETION: u32 = 192;
+
+unsafe extern "system" fn hook_hidd_get_attributes(
+    hid_device_object: *mut c_void,
+    attributes: *mut HidDAttributes,
+) -> u8 {
+    let orig_ptr = ORIG_HIDD_GET_ATTRIBUTES.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: HidDGetAttributesFn = unsafe { std::mem::transmute(orig_ptr) };
+    let ok = unsafe { orig(hid_device_object, attributes) };
+    if ok != 0 && !hid_device_object.is_null() && !attributes.is_null() {
+        let attrs = unsafe { &*attributes };
+        let kind = classify_sony_vid_pid(u32::from(attrs.vendor_id), u32::from(attrs.product_id));
+        if kind != SonyHidKind::None {
+            register_sony_hid_handle(hid_device_object as usize, kind);
+        }
+    }
+    ok
+}
+
+unsafe extern "system" fn hook_create_file_w(
+    lp_file_name: *const u16,
+    dw_desired_access: u32,
+    dw_share_mode: u32,
+    lp_security_attributes: *const c_void,
+    dw_creation_disposition: u32,
+    dw_flags_and_attributes: u32,
+    h_template_file: *mut c_void,
+) -> *mut c_void {
+    let orig_ptr = ORIG_CREATE_FILE_W.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return (-1isize) as *mut c_void;
+    }
+    let kind = unsafe { classify_sony_hid_path_w(lp_file_name) };
+    let orig: CreateFileWFn = unsafe { std::mem::transmute(orig_ptr) };
+    let h = unsafe {
+        orig(
+            lp_file_name,
+            dw_desired_access,
+            dw_share_mode,
+            lp_security_attributes,
+            dw_creation_disposition,
+            dw_flags_and_attributes,
+            h_template_file,
+        )
+    };
+    let hv = h as usize;
+    if hv != 0 && hv != usize::MAX {
+        if kind != SonyHidKind::None {
+            register_sony_hid_handle(hv, kind);
+        } else if SONY_HID_HANDLE_COUNT.load(Ordering::Relaxed) != 0 {
+            // Guard against OS handle-number reuse if a tracked HID handle was closed outside our IAT.
+            unregister_sony_hid_handle(hv);
+        }
+    }
+    h
+}
+
+unsafe extern "system" fn hook_close_handle(h_object: *mut c_void) -> i32 {
+    if SONY_HID_HANDLE_COUNT.load(Ordering::Relaxed) != 0 {
+        unregister_sony_hid_handle(h_object as usize);
+    }
+    let orig_ptr = ORIG_CLOSE_HANDLE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: CloseHandleFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(h_object) }
+}
+
+unsafe extern "system" fn hook_read_file(
+    h_file: *mut c_void,
+    lp_buffer: *mut c_void,
+    n_number_of_bytes_to_read: u32,
+    lp_number_of_bytes_read: *mut u32,
+    lp_overlapped: *mut WinOverlapped,
+) -> i32 {
+    let orig_ptr = ORIG_READ_FILE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: ReadFileFn = unsafe { std::mem::transmute(orig_ptr) };
+    // `< 1 ns` fast-path for all normal disk/pipe I/O when no Sony HID handles are open.
+    let kind = if SONY_HID_HANDLE_COUNT.load(Ordering::Relaxed) == 0 {
+        SonyHidKind::None
+    } else {
+        lookup_sony_hid_handle(h_file as usize)
+    };
+    let ok = unsafe {
+        orig(
+            h_file,
+            lp_buffer,
+            n_number_of_bytes_to_read,
+            lp_number_of_bytes_read,
+            lp_overlapped,
+        )
+    };
+    if kind == SonyHidKind::None || lp_buffer.is_null() {
+        return ok;
+    }
+    if ok != 0 {
+        // Synchronous completion (even on `FILE_FLAG_OVERLAPPED` handles when a HID report is ready).
+        let len = if !lp_number_of_bytes_read.is_null() {
+            unsafe { *lp_number_of_bytes_read as usize }
+        } else if !lp_overlapped.is_null() {
+            unsafe { (*lp_overlapped).internal_high }
+        } else {
+            0
+        }
+        .min(n_number_of_bytes_to_read as usize);
+        unsafe {
+            process_sony_direct_hid_report(kind, lp_buffer, len);
+        }
+    } else if !lp_overlapped.is_null() {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_IO_PENDING {
+            stash_pending_hid_overlapped(
+                lp_overlapped as usize,
+                h_file as usize,
+                lp_buffer as usize,
+                n_number_of_bytes_to_read as usize,
+                kind,
+            );
+        }
+        unsafe {
+            SetLastError(err);
+        }
+    }
+    ok
+}
+
+#[inline]
+unsafe fn finish_overlapped_hid_result(
+    h_file: *mut c_void,
+    lp_overlapped: *mut WinOverlapped,
+    lp_bytes_transferred: *mut u32,
+    ok: i32,
+) {
+    if lp_overlapped.is_null() {
+        return;
+    }
+    if ok != 0 {
+        if let Some((buf, cap, kind)) =
+            take_pending_hid_overlapped(lp_overlapped as usize, h_file as usize)
+        {
+            let len = if !lp_bytes_transferred.is_null() {
+                unsafe { *lp_bytes_transferred as usize }
+            } else {
+                unsafe { (*lp_overlapped).internal_high }
+            }
+            .min(cap);
+            unsafe {
+                process_sony_direct_hid_report(kind, buf as *mut c_void, len);
+            }
+        }
+    } else {
+        let err = unsafe { GetLastError() };
+        if !matches!(
+            err,
+            ERROR_IO_INCOMPLETE | WIN32_WAIT_TIMEOUT | WIN32_WAIT_IO_COMPLETION
+        ) {
+            let _ = take_pending_hid_overlapped(lp_overlapped as usize, h_file as usize);
+        }
+        unsafe {
+            SetLastError(err);
+        }
+    }
+}
+
+unsafe extern "system" fn hook_get_overlapped_result(
+    h_file: *mut c_void,
+    lp_overlapped: *mut WinOverlapped,
+    lp_number_of_bytes_transferred: *mut u32,
+    b_wait: i32,
+) -> i32 {
+    let orig_ptr = ORIG_GET_OVERLAPPED_RESULT.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetOverlappedResultFn = unsafe { std::mem::transmute(orig_ptr) };
+    if PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Relaxed) == 0 {
+        return unsafe { orig(h_file, lp_overlapped, lp_number_of_bytes_transferred, b_wait) };
+    }
+    let ok = unsafe { orig(h_file, lp_overlapped, lp_number_of_bytes_transferred, b_wait) };
+    unsafe {
+        finish_overlapped_hid_result(h_file, lp_overlapped, lp_number_of_bytes_transferred, ok);
+    }
+    ok
+}
+
+unsafe extern "system" fn hook_get_overlapped_result_ex(
+    h_file: *mut c_void,
+    lp_overlapped: *mut WinOverlapped,
+    lp_number_of_bytes_transferred: *mut u32,
+    dw_milliseconds: u32,
+    b_alertable: i32,
+) -> i32 {
+    let orig_ptr = ORIG_GET_OVERLAPPED_RESULT_EX.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetOverlappedResultExFn = unsafe { std::mem::transmute(orig_ptr) };
+    if PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Relaxed) == 0 {
+        return unsafe {
+            orig(
+                h_file,
+                lp_overlapped,
+                lp_number_of_bytes_transferred,
+                dw_milliseconds,
+                b_alertable,
+            )
+        };
+    }
+    let ok = unsafe {
+        orig(
+            h_file,
+            lp_overlapped,
+            lp_number_of_bytes_transferred,
+            dw_milliseconds,
+            b_alertable,
+        )
+    };
+    unsafe {
+        finish_overlapped_hid_result(h_file, lp_overlapped, lp_number_of_bytes_transferred, ok);
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
 // SDL3 / SDL2 Universal Input Suppression & Lock-Free Gamepad Snooping
 // ---------------------------------------------------------------------------
 
 /// Merges button state across up to 4 concurrently polled SDL gamepad handles so polling an
 /// idle secondary controller never flip-flops an active controller's button bits at 60 Hz!
 #[inline]
-fn update_sdl_pad_handle_button(gamepad: *mut c_void, button: i32, pressed: bool) -> bool {
+fn update_sdl_pad_handle_button_at(
+    gamepad: *mut c_void,
+    button: i32,
+    pressed: bool,
+    now_ms: u64,
+) -> bool {
     if !(0..=14).contains(&button) || gamepad.is_null() {
         return pressed;
     }
     let h = gamepad as usize;
     let bit = 1u32 << (button as u32);
+
+    // Reclaim any disconnected / BT-sleeping handle slot not polled for > 1 s so hot-plug
+    // cycles with fresh `SDL_Gamepad*` pointers can never exhaust the 4-slot table!
+    for i in 0..4 {
+        let cur = SDL_PAD_HANDLES[i].load(Ordering::Acquire);
+        if cur != 0 && cur != h {
+            let last = SDL_PAD_LAST_SEEN_MS[i].load(Ordering::Relaxed);
+            if last != 0 && now_ms.saturating_sub(last) > SDL_PAD_HANDLE_STALE_MS {
+                SDL_PAD_MASKS[i].store(0, Ordering::Relaxed);
+                SDL_PAD_LAST_SEEN_MS[i].store(0, Ordering::Relaxed);
+                let _ = SDL_PAD_HANDLES[i].compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+
     let mut slot_idx = None;
     for (i, slot) in SDL_PAD_HANDLES.iter().enumerate() {
         let cur = slot.load(Ordering::Acquire);
@@ -3385,6 +4163,7 @@ fn update_sdl_pad_handle_button(gamepad: *mut c_void, button: i32, pressed: bool
         if cur == 0 {
             match slot.compare_exchange(0, h, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    SDL_PAD_MASKS[i].store(0, Ordering::Relaxed);
                     slot_idx = Some(i);
                     break;
                 }
@@ -3397,6 +4176,7 @@ fn update_sdl_pad_handle_button(gamepad: *mut c_void, button: i32, pressed: bool
         }
     }
     if let Some(i) = slot_idx {
+        SDL_PAD_LAST_SEEN_MS[i].store(now_ms, Ordering::Relaxed);
         if pressed {
             SDL_PAD_MASKS[i].fetch_or(bit, Ordering::Relaxed);
         } else {
@@ -3410,6 +4190,11 @@ fn update_sdl_pad_handle_button(gamepad: *mut c_void, button: i32, pressed: bool
     } else {
         pressed
     }
+}
+
+#[inline]
+fn update_sdl_pad_handle_button(gamepad: *mut c_void, button: i32, pressed: bool) -> bool {
+    update_sdl_pad_handle_button_at(gamepad, button, pressed, proxy_monotonic_ms())
 }
 
 #[inline]
@@ -3647,6 +4432,13 @@ unsafe fn should_swallow_sdl_event(ev_ptr: *const c_void, is_v2: bool, consume: 
                 false
             }
         }
+        SDL_EVENT_JOYSTICK_REMOVED => {
+            if consume {
+                SDL_SWALLOWED_JOY_BTNS.store(0, Ordering::Relaxed);
+                SDL_SWALLOWED_JOY_HAT.store(false, Ordering::Relaxed);
+            }
+            false
+        }
         SDL_EVENT_MOUSE_MOTION
         | SDL_EVENT_MOUSE_WHEEL
         | SDL_EVENT_JOYSTICK_AXIS_MOTION => menyoo_dx12::blocks_game_all_analog_and_mouse(),
@@ -3660,7 +4452,12 @@ unsafe fn should_swallow_sdl_event(ev_ptr: *const c_void, is_v2: bool, consume: 
                 for h in &SDL_PAD_HANDLES {
                     h.store(0, Ordering::Relaxed);
                 }
+                for ts in &SDL_PAD_LAST_SEEN_MS {
+                    ts.store(0, Ordering::Relaxed);
+                }
                 SDL_SWALLOWED_PAD_BTNS.store(0, Ordering::Relaxed);
+                SDL_SWALLOWED_JOY_BTNS.store(0, Ordering::Relaxed);
+                SDL_SWALLOWED_JOY_HAT.store(false, Ordering::Relaxed);
                 menyoo_dx12::clear_host_sdl_gamepad();
             }
             false
@@ -3944,7 +4741,7 @@ unsafe extern "system" fn hook_get_proc_address(
 
     // Ultra-fast first-byte filter (~3 ns reject on >98% of calls).
     let b0 = unsafe { *lp_proc_name };
-    if !matches!(b0, b'S' | b'X' | b'G' | b'H') {
+    if !matches!(b0, b'S' | b'X' | b'G' | b'H' | b'C' | b'R') {
         return real;
     }
     let mut name_buf = [0u8; 40];
@@ -4068,6 +4865,39 @@ unsafe extern "system" fn hook_get_proc_address(
         b"HidP_GetUsages" if module_equals_cstr(h_module, b"hid.dll\0") => {
             bind_dynamic_hook(IatHookTarget::HidPGetUsages, real_addr)
         }
+        b"HidD_GetAttributes" if module_equals_cstr(h_module, b"hid.dll\0") => {
+            bind_dynamic_hook(IatHookTarget::HidDGetAttributes, real_addr)
+        }
+        b"CreateFileW"
+            if module_equals_cstr(h_module, b"kernel32.dll\0")
+                || module_equals_cstr(h_module, b"kernelbase.dll\0") =>
+        {
+            bind_dynamic_hook(IatHookTarget::CreateFileW, real_addr)
+        }
+        b"ReadFile"
+            if module_equals_cstr(h_module, b"kernel32.dll\0")
+                || module_equals_cstr(h_module, b"kernelbase.dll\0") =>
+        {
+            bind_dynamic_hook(IatHookTarget::ReadFile, real_addr)
+        }
+        b"GetOverlappedResult"
+            if module_equals_cstr(h_module, b"kernel32.dll\0")
+                || module_equals_cstr(h_module, b"kernelbase.dll\0") =>
+        {
+            bind_dynamic_hook(IatHookTarget::GetOverlappedResult, real_addr)
+        }
+        b"GetOverlappedResultEx"
+            if module_equals_cstr(h_module, b"kernel32.dll\0")
+                || module_equals_cstr(h_module, b"kernelbase.dll\0") =>
+        {
+            bind_dynamic_hook(IatHookTarget::GetOverlappedResultEx, real_addr)
+        }
+        b"CloseHandle"
+            if module_equals_cstr(h_module, b"kernel32.dll\0")
+                || module_equals_cstr(h_module, b"kernelbase.dll\0") =>
+        {
+            bind_dynamic_hook(IatHookTarget::CloseHandle, real_addr)
+        }
         _ => real,
     }
 }
@@ -4169,9 +4999,15 @@ enum IatHookTarget {
     SdlGetRelativeMouseState = 23,
     Sdl3GetJoystickHat = 24,
     Sdl2GetJoystickHat = 25,
+    HidDGetAttributes = 26,
+    CreateFileW = 27,
+    ReadFile = 28,
+    GetOverlappedResult = 29,
+    GetOverlappedResultEx = 30,
+    CloseHandle = 31,
 }
 
-const ALL_IAT_TARGETS: [IatHookTarget; 26] = [
+const ALL_IAT_TARGETS: [IatHookTarget; 32] = [
     IatHookTarget::GetAsyncKeyState,
     IatHookTarget::GetKeyState,
     IatHookTarget::GetKeyboardState,
@@ -4198,12 +5034,18 @@ const ALL_IAT_TARGETS: [IatHookTarget; 26] = [
     IatHookTarget::SdlGetRelativeMouseState,
     IatHookTarget::Sdl3GetJoystickHat,
     IatHookTarget::Sdl2GetJoystickHat,
+    IatHookTarget::HidDGetAttributes,
+    IatHookTarget::CreateFileW,
+    IatHookTarget::ReadFile,
+    IatHookTarget::GetOverlappedResult,
+    IatHookTarget::GetOverlappedResultEx,
+    IatHookTarget::CloseHandle,
 ];
 
 impl IatHookTarget {
     #[inline]
-    const fn bit(self) -> u32 {
-        1u32 << (self as u32)
+    const fn bit(self) -> u64 {
+        1u64 << (self as u32)
     }
 
     fn spec(self) -> (&'static AtomicUsize, usize, &'static str) {
@@ -4338,11 +5180,41 @@ impl IatHookTarget {
                 hook_sdl2_get_joystick_hat as *const () as usize,
                 "SDL2.dll!SDL_JoystickGetHat",
             ),
+            Self::HidDGetAttributes => (
+                &ORIG_HIDD_GET_ATTRIBUTES,
+                hook_hidd_get_attributes as *const () as usize,
+                "hid.dll!HidD_GetAttributes",
+            ),
+            Self::CreateFileW => (
+                &ORIG_CREATE_FILE_W,
+                hook_create_file_w as *const () as usize,
+                "kernel32.dll!CreateFileW",
+            ),
+            Self::ReadFile => (
+                &ORIG_READ_FILE,
+                hook_read_file as *const () as usize,
+                "kernel32.dll!ReadFile",
+            ),
+            Self::GetOverlappedResult => (
+                &ORIG_GET_OVERLAPPED_RESULT,
+                hook_get_overlapped_result as *const () as usize,
+                "kernel32.dll!GetOverlappedResult",
+            ),
+            Self::GetOverlappedResultEx => (
+                &ORIG_GET_OVERLAPPED_RESULT_EX,
+                hook_get_overlapped_result_ex as *const () as usize,
+                "kernel32.dll!GetOverlappedResultEx",
+            ),
+            Self::CloseHandle => (
+                &ORIG_CLOSE_HANDLE,
+                hook_close_handle as *const () as usize,
+                "kernel32.dll!CloseHandle",
+            ),
         }
     }
 }
 
-fn format_hook_bits(bits: u32) -> String {
+fn format_hook_bits(bits: u64) -> String {
     let mut labels = Vec::new();
     for t in ALL_IAT_TARGETS {
         if (bits & t.bit()) != 0 {
@@ -4366,13 +5238,37 @@ fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget> {
             "GetRawInputBuffer" => Some(IatHookTarget::GetRawInputBuffer),
             _ => None,
         },
-        "kernel32.dll"
-        | "api-ms-win-core-libraryloader-l1-2-0.dll"
+        "kernel32.dll" | "kernelbase.dll" => match fn_name {
+            "GetProcAddress" => Some(IatHookTarget::GetProcAddress),
+            "CreateFileW" => Some(IatHookTarget::CreateFileW),
+            "ReadFile" => Some(IatHookTarget::ReadFile),
+            "GetOverlappedResult" => Some(IatHookTarget::GetOverlappedResult),
+            "GetOverlappedResultEx" => Some(IatHookTarget::GetOverlappedResultEx),
+            "CloseHandle" => Some(IatHookTarget::CloseHandle),
+            _ => None,
+        },
+        "api-ms-win-core-libraryloader-l1-2-0.dll"
         | "api-ms-win-core-libraryloader-l1-1-0.dll"
         | "api-ms-win-core-libraryloader-l1-2-1.dll"
             if fn_name == "GetProcAddress" =>
         {
             Some(IatHookTarget::GetProcAddress)
+        }
+        "api-ms-win-core-file-l1-1-0.dll"
+        | "api-ms-win-core-file-l1-2-0.dll"
+        | "api-ms-win-core-file-l1-2-1.dll"
+        | "api-ms-win-core-file-l1-2-2.dll" => match fn_name {
+            "CreateFileW" => Some(IatHookTarget::CreateFileW),
+            "ReadFile" => Some(IatHookTarget::ReadFile),
+            _ => None,
+        },
+        "api-ms-win-core-io-l1-1-0.dll" | "api-ms-win-core-io-l1-1-1.dll" => match fn_name {
+            "GetOverlappedResult" => Some(IatHookTarget::GetOverlappedResult),
+            "GetOverlappedResultEx" => Some(IatHookTarget::GetOverlappedResultEx),
+            _ => None,
+        },
+        "api-ms-win-core-handle-l1-1-0.dll" if fn_name == "CloseHandle" => {
+            Some(IatHookTarget::CloseHandle)
         }
         "xinput1_4.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput14),
         "xinput9_1_0.dll" if fn_name == "XInputGetState" => Some(IatHookTarget::XInput910),
@@ -4380,6 +5276,7 @@ fn match_iat_by_name(dll_lower: &str, fn_name: &str) -> Option<IatHookTarget> {
         "hid.dll" => match fn_name {
             "HidP_GetUsageValue" => Some(IatHookTarget::HidPGetUsageValue),
             "HidP_GetUsages" => Some(IatHookTarget::HidPGetUsages),
+            "HidD_GetAttributes" => Some(IatHookTarget::HidDGetAttributes),
             _ => None,
         },
         "sdl3.dll" => match fn_name {
@@ -4448,11 +5345,36 @@ fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHoo
             None
         }
         "kernel32.dll"
+        | "kernelbase.dll"
         | "api-ms-win-core-libraryloader-l1-2-0.dll"
         | "api-ms-win-core-libraryloader-l1-1-0.dll"
-        | "api-ms-win-core-libraryloader-l1-2-1.dll" => {
-            if resolve_export(b"kernel32.dll\0", b"GetProcAddress\0".as_ptr()) == iat_addr {
-                return Some(IatHookTarget::GetProcAddress);
+        | "api-ms-win-core-libraryloader-l1-2-1.dll"
+        | "api-ms-win-core-file-l1-1-0.dll"
+        | "api-ms-win-core-file-l1-2-0.dll"
+        | "api-ms-win-core-file-l1-2-1.dll"
+        | "api-ms-win-core-file-l1-2-2.dll"
+        | "api-ms-win-core-io-l1-1-0.dll"
+        | "api-ms-win-core-io-l1-1-1.dll"
+        | "api-ms-win-core-handle-l1-1-0.dll" => {
+            for (name, target) in [
+                (b"GetProcAddress\0".as_slice(), IatHookTarget::GetProcAddress),
+                (b"CreateFileW\0".as_slice(), IatHookTarget::CreateFileW),
+                (b"ReadFile\0".as_slice(), IatHookTarget::ReadFile),
+                (
+                    b"GetOverlappedResult\0".as_slice(),
+                    IatHookTarget::GetOverlappedResult,
+                ),
+                (
+                    b"GetOverlappedResultEx\0".as_slice(),
+                    IatHookTarget::GetOverlappedResultEx,
+                ),
+                (b"CloseHandle\0".as_slice(), IatHookTarget::CloseHandle),
+            ] {
+                if resolve_export(b"kernel32.dll\0", name.as_ptr()) == iat_addr
+                    || resolve_export(b"kernelbase.dll\0", name.as_ptr()) == iat_addr
+                {
+                    return Some(target);
+                }
             }
             None
         }
@@ -4486,6 +5408,9 @@ fn match_iat_by_resolved_addr(dll_lower: &str, iat_addr: usize) -> Option<IatHoo
             }
             if resolve_export(b"hid.dll\0", b"HidP_GetUsages\0".as_ptr()) == iat_addr {
                 return Some(IatHookTarget::HidPGetUsages);
+            }
+            if resolve_export(b"hid.dll\0", b"HidD_GetAttributes\0".as_ptr()) == iat_addr {
+                return Some(IatHookTarget::HidDGetAttributes);
             }
             None
         }
@@ -4553,7 +5478,7 @@ fn claim_module_base(base: usize) -> bool {
 
 /// Loader-lock-safe IAT hooker for a single PE module (deduplicated per module base).
 /// Never performs file I/O, never calls `LoadLibrary`, and never self-hooks `dxgi.dll`.
-fn hook_module_input_iat_once(base: usize) -> u32 {
+fn hook_module_input_iat_once(base: usize) -> u64 {
     if !claim_module_base(base) {
         return 0;
     }
@@ -4589,8 +5514,8 @@ fn install_host_input_iat_hooks() {
         scan_known_input_modules_silent();
         let iat_bits = HOOKED_TARGET_BITS.load(Ordering::Relaxed);
         let dyn_bits = DYNAMIC_HOOK_BITS.load(Ordering::Relaxed);
-        let combined = (u64::from(dyn_bits) << 32) | u64::from(iat_bits);
-        LAST_LOGGED_HOOK_BITS.store(combined, Ordering::Relaxed);
+        LAST_LOGGED_IAT_BITS.store(iat_bits, Ordering::Relaxed);
+        LAST_LOGGED_DYN_BITS.store(dyn_bits, Ordering::Relaxed);
         proxy_log(&format!(
             "[Menyoo DX12] Input hooks active: iat=[{}] dynamic=[{}]",
             format_hook_bits(iat_bits),
@@ -4604,9 +5529,9 @@ fn scan_late_input_modules_and_log() {
     scan_known_input_modules_silent();
     let iat_bits = HOOKED_TARGET_BITS.load(Ordering::Relaxed);
     let dyn_bits = DYNAMIC_HOOK_BITS.load(Ordering::Relaxed);
-    let combined = (u64::from(dyn_bits) << 32) | u64::from(iat_bits);
-    let prev = LAST_LOGGED_HOOK_BITS.swap(combined, Ordering::Relaxed);
-    if combined != prev {
+    let prev_iat = LAST_LOGGED_IAT_BITS.swap(iat_bits, Ordering::Relaxed);
+    let prev_dyn = LAST_LOGGED_DYN_BITS.swap(dyn_bits, Ordering::Relaxed);
+    if iat_bits != prev_iat || dyn_bits != prev_dyn {
         proxy_log(&format!(
             "[Menyoo DX12] Input hooks updated on Present: iat=[{}] dynamic=[{}]",
             format_hook_bits(iat_bits),
@@ -4615,8 +5540,8 @@ fn scan_late_input_modules_and_log() {
     }
 }
 
-fn hook_module_input_iat(base: usize) -> u32 {
-    let mut hooked_bits = 0u32;
+fn hook_module_input_iat(base: usize) -> u64 {
+    let mut hooked_bits = 0u64;
     // 1. Validate DOS header (`MZ`) and `e_lfanew`.
     if menyoo_dx12::trainer::safe_read::<u16>(base) != Some(0x5A4D) {
         return 0;
@@ -4696,9 +5621,17 @@ fn hook_module_input_iat(base: usize) -> u32 {
             dll_base,
             "user32.dll"
                 | "kernel32.dll"
+                | "kernelbase.dll"
                 | "api-ms-win-core-libraryloader-l1-2-0.dll"
                 | "api-ms-win-core-libraryloader-l1-1-0.dll"
                 | "api-ms-win-core-libraryloader-l1-2-1.dll"
+                | "api-ms-win-core-file-l1-1-0.dll"
+                | "api-ms-win-core-file-l1-2-0.dll"
+                | "api-ms-win-core-file-l1-2-1.dll"
+                | "api-ms-win-core-file-l1-2-2.dll"
+                | "api-ms-win-core-io-l1-1-0.dll"
+                | "api-ms-win-core-io-l1-1-1.dll"
+                | "api-ms-win-core-handle-l1-1-0.dll"
                 | "xinput1_4.dll"
                 | "xinput9_1_0.dll"
                 | "xinput1_3.dll"
@@ -4790,6 +5723,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<XInputGamepad>(), 12);
         assert_eq!(std::mem::size_of::<XInputState>(), 16);
         assert_eq!(std::mem::size_of::<ImageImportDescriptor>(), 20);
+        assert_eq!(std::mem::size_of::<HidDAttributes>(), 12);
+        assert_eq!(std::mem::size_of::<WinOverlapped>(), 32);
+        assert_eq!(IatHookTarget::CloseHandle.bit(), 1u64 << 31);
     }
 
     #[test]
@@ -4823,6 +5759,34 @@ mod tests {
         assert!(matches!(
             match_iat_by_name("api-ms-win-core-libraryloader-l1-2-0.dll", "GetProcAddress"),
             Some(IatHookTarget::GetProcAddress)
+        ));
+        assert!(matches!(
+            match_iat_by_name("hid.dll", "HidD_GetAttributes"),
+            Some(IatHookTarget::HidDGetAttributes)
+        ));
+        assert!(matches!(
+            match_iat_by_name("kernel32.dll", "CreateFileW"),
+            Some(IatHookTarget::CreateFileW)
+        ));
+        assert!(matches!(
+            match_iat_by_name("api-ms-win-core-file-l1-1-0.dll", "CreateFileW"),
+            Some(IatHookTarget::CreateFileW)
+        ));
+        assert!(matches!(
+            match_iat_by_name("api-ms-win-core-file-l1-2-0.dll", "ReadFile"),
+            Some(IatHookTarget::ReadFile)
+        ));
+        assert!(matches!(
+            match_iat_by_name("api-ms-win-core-io-l1-1-0.dll", "GetOverlappedResult"),
+            Some(IatHookTarget::GetOverlappedResult)
+        ));
+        assert!(matches!(
+            match_iat_by_name("api-ms-win-core-io-l1-1-1.dll", "GetOverlappedResultEx"),
+            Some(IatHookTarget::GetOverlappedResultEx)
+        ));
+        assert!(matches!(
+            match_iat_by_name("api-ms-win-core-handle-l1-1-0.dll", "CloseHandle"),
+            Some(IatHookTarget::CloseHandle)
         ));
         assert!(match_iat_by_name("kernel32.dll", "LoadLibraryW").is_none());
 
@@ -4954,6 +5918,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("menyoo_proxy_unit_test_stuff");
         let _ = std::fs::create_dir_all(&tmp);
         assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        let prev_block = menyoo_dx12::block_all_game_input_while_open();
 
         ORIG_GET_ASYNC_KEY_STATE.store(mock_get_async as *const () as usize, Ordering::Release);
         ORIG_GET_KEY_STATE.store(mock_get_async as *const () as usize, Ordering::Release);
@@ -4970,7 +5935,42 @@ mod tests {
         assert!(menyoo_dx12::is_open());
 
         let open_vk = menyoo_dx12::open_key_vk() as i32;
-        // 1. GetAsyncKeyState / GetKeyState: block ONLY arrows + open_vk.
+        // 0. Default-ON mode (`block_all_game_input_while_open = true`) blocks WASD, mouse & sticks
+        //    for the game while STILL allowing menu nav + F7 + RB+Left toggle!
+        menyoo_dx12::set_block_all_game_input_while_open(true);
+        assert!(menyoo_dx12::blocks_game_all_analog_and_mouse());
+        for vk in [0x01, 0x02, 0x57, 0x41, 0x53, 0x44, 0x26, open_vk] {
+            assert_eq!(unsafe { hook_get_async_key_state(vk) }, 0);
+            assert_eq!(unsafe { hook_get_key_state(vk) }, 0);
+        }
+        let mut xst_def = XInputState {
+            dw_packet_number: 0,
+            gamepad: XInputGamepad {
+                w_buttons: 0,
+                b_left_trigger: 0,
+                b_right_trigger: 0,
+                s_thumb_lx: 0,
+                s_thumb_ly: 0,
+                s_thumb_rx: 0,
+                s_thumb_ry: 0,
+            },
+        };
+        assert_eq!(unsafe { hook_xinput_get_state_1_4(0xFFFF, &mut xst_def) }, 0);
+        assert_eq!(xst_def.gamepad.w_buttons, 0);
+        assert_eq!(xst_def.gamepad.b_left_trigger, 0);
+        assert_eq!(xst_def.gamepad.b_right_trigger, 0);
+        assert_eq!(xst_def.gamepad.s_thumb_lx, 0);
+        assert_eq!(xst_def.gamepad.s_thumb_ry, 0);
+        // Menu still closes and re-opens cleanly via RB + D-Pad Left while block_all = true!
+        assert!(!menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        assert!(!menyoo_dx12::is_open());
+        assert!(menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        assert!(menyoo_dx12::is_open());
+
+        // 1. Optional OFF mode (`block_all_game_input_while_open = false`): block ONLY arrows + open_vk.
+        menyoo_dx12::set_block_all_game_input_while_open(false);
         for vk in [0x25, 0x26, 0x27, 0x28, open_vk] {
             assert_eq!(unsafe { hook_get_async_key_state(vk) }, 0);
             assert_eq!(unsafe { hook_get_key_state(vk) }, 0);
@@ -5114,6 +6114,7 @@ mod tests {
         assert_eq!(unsafe { hook_xinput_get_state_1_4(0x0204, &mut xst) }, 0);
         assert_eq!(xst.gamepad.w_buttons, 0x0200); // RB + D-Pad Left chord strips ONLY D-Pad Left!
 
+        menyoo_dx12::set_block_all_game_input_while_open(prev_block);
         ORIG_GET_ASYNC_KEY_STATE.store(0, Ordering::Release);
         ORIG_GET_KEY_STATE.store(0, Ordering::Release);
         ORIG_GET_KEYBOARD_STATE.store(0, Ordering::Release);
@@ -5150,9 +6151,14 @@ mod tests {
         }
 
         let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join("menyoo_proxy_pad_capture_test_stuff");
+        let tmp = std::env::temp_dir().join(format!(
+            "menyoo_proxy_pad_capture_test_stuff_{}",
+            std::process::id()
+        ));
         let _ = std::fs::create_dir_all(&tmp);
         assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        let prev_block = menyoo_dx12::block_all_game_input_while_open();
+        menyoo_dx12::set_block_all_game_input_while_open(false);
         ORIG_XINPUT_1_4.store(mock_xinput_atomic as *const () as usize, Ordering::Release);
 
         const RB_LEFT: u32 = 0x800 | 0x100;
@@ -5261,6 +6267,7 @@ mod tests {
         assert!(!menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
         let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
         assert!(!menyoo_dx12::is_open());
+        menyoo_dx12::set_block_all_game_input_while_open(prev_block);
         ORIG_XINPUT_1_4.store(0, Ordering::Release);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -5315,6 +6322,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("menyoo_proxy_hid_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        let prev_block = menyoo_dx12::block_all_game_input_while_open();
+        menyoo_dx12::set_block_all_game_input_while_open(false);
         ORIG_HIDP_GET_USAGE_VALUE.store(mock_hid_val as *const () as usize, Ordering::Release);
         ORIG_HIDP_GET_USAGES.store(mock_hid_usages as *const () as usize, Ordering::Release);
 
@@ -5411,6 +6420,7 @@ mod tests {
         // Cleanup
         let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
         let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        menyoo_dx12::set_block_all_game_input_while_open(prev_block);
         ORIG_HIDP_GET_USAGE_VALUE.store(0, Ordering::Release);
         ORIG_HIDP_GET_USAGES.store(0, Ordering::Release);
         let _ = std::fs::remove_dir_all(&tmp);
@@ -5484,6 +6494,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("menyoo_proxy_sdl_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        let prev_block = menyoo_dx12::block_all_game_input_while_open();
+        menyoo_dx12::set_block_all_game_input_while_open(false);
 
         static MOCK_SDL_BTN_MASK: AtomicU32 = AtomicU32::new(0);
         static MOCK_SDL_KBD: Mutex<[u8; 512]> = Mutex::new([0u8; 512]);
@@ -5757,6 +6769,7 @@ mod tests {
         MOCK_SDL_BTN_MASK.store(0, Ordering::Relaxed);
         let _ = unsafe { hook_sdl3_get_gamepad_button(std::ptr::null_mut(), 1) };
         let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        menyoo_dx12::set_block_all_game_input_while_open(prev_block);
         ORIG_SDL3_GET_GAMEPAD_BUTTON.store(0, Ordering::Release);
         ORIG_SDL_GET_KEYBOARD_STATE.store(0, Ordering::Release);
         ORIG_SDL3_POLL_EVENT.store(0, Ordering::Release);
@@ -5771,6 +6784,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("menyoo_proxy_gpa_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        let prev_block = menyoo_dx12::block_all_game_input_while_open();
+        menyoo_dx12::set_block_all_game_input_while_open(false);
 
         // Open menu for filtering checks.
         const RB_LEFT: u32 = 0x800 | 0x100;
@@ -5902,6 +6917,7 @@ mod tests {
         // Cleanup
         let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
         let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        menyoo_dx12::set_block_all_game_input_while_open(prev_block);
         ORIG_GET_RAW_INPUT_BUFFER.store(0, Ordering::Release);
         ORIG_GET_PROC_ADDRESS.store(0, Ordering::Release);
         ORIG_SDL3_GET_GAMEPAD_BUTTON.store(0, Ordering::Release);
@@ -5920,6 +6936,10 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&tmp);
         assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        if menyoo_dx12::is_open() {
+            let _ = menyoo_dx12::feed_gamepad_buttons(0x800 | 0x100, true);
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
 
         menyoo_dx12::menu::BRIDGE
             .text_prompt_active
@@ -6405,6 +7425,428 @@ mod tests {
         menyoo_dx12::set_block_all_game_input_while_open(prev_block);
         let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
         let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        clear_all_swallowed_input_bitmaps();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v314_sdl_hotplug_slot_recycling_joystick_removed_and_wheel_closed_gate() {
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "menyoo_proxy_v314_hotplug_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        clear_all_swallowed_input_bitmaps();
+        for h in &SDL_PAD_HANDLES {
+            h.store(0, Ordering::Relaxed);
+        }
+
+        // 1. Fill all 4 SDL gamepad handle slots with pressed buttons at t=100, then simulate BT
+        //    sleep/reconnect with a 5th fresh `SDL_Gamepad*` pointer at t=1500 (> 1000 ms stale):
+        //    stale handles MUST evict cleanly & their old pressed bits MUST NOT leak into slot 5!
+        for i in 0..4usize {
+            let h = (0x5000 + i * 0x100) as *mut c_void;
+            assert!(update_sdl_pad_handle_button_at(h, 11, true, 100));
+        }
+        let h5 = 0x9000usize as *mut c_void;
+        assert!(
+            !update_sdl_pad_handle_button_at(h5, 11, false, 1500),
+            "stale disconnected SDL handles must be evicted and never leak held DPAD_UP into new handle"
+        );
+        assert!(update_sdl_pad_handle_button_at(h5, 11, true, 1500));
+        assert!(!update_sdl_pad_handle_button_at(h5, 11, false, 1505));
+
+        // 2. `SDL_EVENT_JOYSTICK_REMOVED (0x606)` clears swallowed joystick hat/buttons on unplug!
+        SDL_SWALLOWED_JOY_HAT.store(true, Ordering::Relaxed);
+        SDL_SWALLOWED_JOY_BTNS.store(0xFFFF, Ordering::Relaxed);
+        let mut ev_rem = [0u8; SDL3_EVENT_STRIDE];
+        ev_rem[0..4].copy_from_slice(&SDL_EVENT_JOYSTICK_REMOVED.to_le_bytes());
+        assert!(!unsafe { should_swallow_sdl_event(ev_rem.as_ptr().cast(), false, true) });
+        assert!(!SDL_SWALLOWED_JOY_HAT.load(Ordering::Relaxed));
+        assert_eq!(SDL_SWALLOWED_JOY_BTNS.load(Ordering::Relaxed), 0);
+
+        // 3. Closed menu `WM_MOUSEWHEEL` forwards straight to game (does NOT swallow!).
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        if menyoo_dx12::is_open() {
+            let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
+        assert!(!menyoo_dx12::is_open());
+        static WHEEL_FWD: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn mock_wheel_proc(
+            _hwnd: HWND,
+            msg: u32,
+            _wp: WPARAM,
+            _lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_MOUSEWHEEL {
+                WHEEL_FWD.fetch_add(1, Ordering::Relaxed);
+            }
+            42
+        }
+        let fake_hwnd = 0x2222_3333usize as HWND;
+        if let Ok(mut map) = orig_wndprocs().lock() {
+            map.insert(fake_hwnd as usize, mock_wheel_proc as *const () as isize);
+        }
+        FAST_WNDPROC_FN.store(mock_wheel_proc as *const () as usize, Ordering::Relaxed);
+        FAST_WNDPROC_HWND.store(fake_hwnd as usize, Ordering::Release);
+        WHEEL_FWD.store(0, Ordering::Relaxed);
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, 120 << 16, 0) }, 42);
+        assert_eq!(WHEEL_FWD.load(Ordering::Relaxed), 1);
+
+        // Cleanup
+        let _ = remove_wndproc_entry(fake_hwnd as usize);
+        clear_all_swallowed_input_bitmaps();
+        for h in &SDL_PAD_HANDLES {
+            h.store(0, Ordering::Relaxed);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v314_direct_hid_readfile_and_overlapped_dualsense_ds4_phone_isolation() {
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "menyoo_proxy_v314_direct_hid_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        let prev_block = menyoo_dx12::block_all_game_input_while_open();
+        clear_all_swallowed_input_bitmaps();
+        reset_direct_hid_tracking_tables();
+
+        // 0. Verify standard IEEE 802.3 CRC-32 check vector (`"123456789"` -> `0xCBF43926`).
+        assert_eq!(!crc32_ieee_step(0xFFFF_FFFF, b"123456789"), 0xCBF4_3926);
+
+        // 1. `CreateFileW` path classification (USB + Bluetooth Sony HID vs disk/non-Sony HID)
+        //    + `HidD_GetAttributes` handle tracking (idempotent) + `CloseHandle` eviction!
+        let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let usb_ds_path = to_wide(
+            r"\\?\HID#VID_054C&PID_0CE6&MI_03#8&1a2b3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        );
+        let bt_ds_path = to_wide(
+            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#a&1234#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        );
+        let ds4_path = to_wide(r"\\?\hid#vid_054c&pid_09cc#7&deadbeef#{4d1e55b2-f16f-11cf-88cb-001111000030}");
+        let xbox_hid_path = to_wide(r"\\?\hid#vid_045e&pid_02ea#7&1234#{4d1e55b2-f16f-11cf-88cb-001111000030}");
+        let disk_path = to_wide(r"D:\saves\profile.dat");
+
+        assert_eq!(unsafe { classify_sony_hid_path_w(usb_ds_path.as_ptr()) }, SonyHidKind::DualSense);
+        assert_eq!(unsafe { classify_sony_hid_path_w(bt_ds_path.as_ptr()) }, SonyHidKind::DualSense);
+        assert_eq!(unsafe { classify_sony_hid_path_w(ds4_path.as_ptr()) }, SonyHidKind::DualShock4);
+        assert_eq!(unsafe { classify_sony_hid_path_w(xbox_hid_path.as_ptr()) }, SonyHidKind::None);
+        assert_eq!(unsafe { classify_sony_hid_path_w(disk_path.as_ptr()) }, SonyHidKind::None);
+
+        const H_DS_USB: usize = 0x4100;
+        const H_DS_BT: usize = 0x4200;
+        const H_DS4_ATTR: usize = 0x4300;
+        const H_DISK: usize = 0x4400;
+
+        static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn mock_create_file_w(
+            _name: *const u16,
+            _acc: u32,
+            _share: u32,
+            _sec: *const c_void,
+            _disp: u32,
+            _flags: u32,
+            _tmpl: *mut c_void,
+        ) -> *mut c_void {
+            NEXT_HANDLE.load(Ordering::Acquire) as *mut c_void
+        }
+        unsafe extern "system" fn mock_hidd_get_attrs(
+            h: *mut c_void,
+            attrs: *mut HidDAttributes,
+        ) -> u8 {
+            if !attrs.is_null() {
+                unsafe {
+                    (*attrs).size = std::mem::size_of::<HidDAttributes>() as u32;
+                    (*attrs).vendor_id = 0x054C;
+                    (*attrs).product_id = if (h as usize) == H_DS4_ATTR { 0x09CC } else { 0x0CE6 };
+                    (*attrs).version_number = 0x0100;
+                }
+            }
+            1
+        }
+        unsafe extern "system" fn mock_close_handle(_h: *mut c_void) -> i32 {
+            1
+        }
+
+        ORIG_CREATE_FILE_W.store(mock_create_file_w as *const () as usize, Ordering::Release);
+        ORIG_HIDD_GET_ATTRIBUTES.store(mock_hidd_get_attrs as *const () as usize, Ordering::Release);
+        ORIG_CLOSE_HANDLE.store(mock_close_handle as *const () as usize, Ordering::Release);
+
+        NEXT_HANDLE.store(H_DS_USB, Ordering::Release);
+        let h_usb = unsafe { hook_create_file_w(usb_ds_path.as_ptr(), 0, 0, std::ptr::null(), 3, 0, std::ptr::null_mut()) };
+        assert_eq!(h_usb as usize, H_DS_USB);
+        assert_eq!(lookup_sony_hid_handle(H_DS_USB), SonyHidKind::DualSense);
+        assert_eq!(SONY_HID_HANDLE_COUNT.load(Ordering::Acquire), 1);
+
+        // Calling `HidD_GetAttributes` on the SAME already-tracked handle must be idempotent (count stays 1)!
+        let mut attrs = HidDAttributes { size: 12, vendor_id: 0, product_id: 0, version_number: 0 };
+        assert_eq!(unsafe { hook_hidd_get_attributes(h_usb, &mut attrs) }, 1);
+        assert_eq!(SONY_HID_HANDLE_COUNT.load(Ordering::Acquire), 1);
+
+        // Register a Bluetooth DualSense via `CreateFileW` + a DS4 purely via `HidD_GetAttributes` + a non-Sony disk file!
+        NEXT_HANDLE.store(H_DS_BT, Ordering::Release);
+        let h_bt = unsafe { hook_create_file_w(bt_ds_path.as_ptr(), 0, 0, std::ptr::null(), 3, 0, std::ptr::null_mut()) };
+        assert_eq!(lookup_sony_hid_handle(h_bt as usize), SonyHidKind::DualSense);
+
+        assert_eq!(unsafe { hook_hidd_get_attributes(H_DS4_ATTR as *mut c_void, &mut attrs) }, 1);
+        assert_eq!(lookup_sony_hid_handle(H_DS4_ATTR), SonyHidKind::DualShock4);
+
+        NEXT_HANDLE.store(H_DISK, Ordering::Release);
+        let h_disk = unsafe { hook_create_file_w(disk_path.as_ptr(), 0, 0, std::ptr::null(), 3, 0, std::ptr::null_mut()) };
+        assert_eq!(lookup_sony_hid_handle(h_disk as usize), SonyHidKind::None);
+        assert_eq!(SONY_HID_HANDLE_COUNT.load(Ordering::Acquire), 3);
+
+        // Open Menyoo for navigation suppression tests.
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        if !menyoo_dx12::is_open() {
+            assert!(menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true));
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
+        assert!(menyoo_dx12::is_open());
+
+        // 2. Wired USB DualSense `0x01` (64B) sync `ReadFile` with D-Pad Up (`b0 = 0x00`) + Cross + Square:
+        //    - `Block ALL = OFF`: D-Pad Up neutralized (`0x08`), Cross cleared, Square kept (`0x18`), sticks kept!
+        //    - `Block ALL = ON`: ALL sticks centered (`128`), triggers `0`, `b0 = 0x08`, `b1 = 0`, `b2 = 0`!
+        unsafe extern "system" fn mock_read_file_sync(
+            _h: *mut c_void,
+            buf: *mut c_void,
+            n: u32,
+            bytes_read: *mut u32,
+            _ov: *mut WinOverlapped,
+        ) -> i32 {
+            let s = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, n as usize) };
+            s.fill(0);
+            s[0] = 0x01;
+            s[1] = 240; // LX deflected
+            s[2] = 20;  // LY deflected
+            s[3] = 250; // RX deflected
+            s[4] = 10;  // RY deflected
+            s[5] = 200; // L2
+            s[6] = 180; // R2
+            s[7] = 0x33; // USB sequence counter
+            s[8] = 0x10 | 0x20 | 0x00; // Square + Cross + D-Pad Up (0x00)
+            s[9] = 0x02; // R1
+            s[10] = 0x02; // Touchpad click
+            s[12] = 0x42; // Non-zero USB sensor timestamp byte
+            s[53] = 0x18; // USB charging/battery byte
+            if !bytes_read.is_null() {
+                unsafe { *bytes_read = n };
+            }
+            1
+        }
+        ORIG_READ_FILE.store(mock_read_file_sync as *const () as usize, Ordering::Release);
+
+        // 2a. `Block ALL = OFF`: D-Pad Up -> `0x08` neutral (phone NEVER opens!), Square preserved, sticks preserved!
+        menyoo_dx12::set_block_all_game_input_while_open(false);
+        let mut usb_buf = [0u8; 64];
+        let mut got = 0u32;
+        assert_eq!(
+            unsafe { hook_read_file(h_usb, usb_buf.as_mut_ptr().cast(), 64, &mut got, std::ptr::null_mut()) },
+            1
+        );
+        assert_eq!(got, 64);
+        assert_eq!(usb_buf[8], 0x18, "USB DualSense D-Pad Up must neutralize to 0x08 & clear Cross while keeping Square");
+        assert_eq!(usb_buf[9], 0x02, "R1 preserved when Block ALL is OFF");
+        assert_eq!(usb_buf[1], 240, "sticks preserved when Block ALL is OFF");
+
+        // 2b. `Block ALL = ON`: full neutralization of sticks, triggers, hat, b1, b2!
+        menyoo_dx12::set_block_all_game_input_while_open(true);
+        assert_eq!(
+            unsafe { hook_read_file(h_usb, usb_buf.as_mut_ptr().cast(), 64, &mut got, std::ptr::null_mut()) },
+            1
+        );
+        assert_eq!([usb_buf[1], usb_buf[2], usb_buf[3], usb_buf[4]], [128, 128, 128, 128]);
+        assert_eq!([usb_buf[5], usb_buf[6]], [0, 0]);
+        assert_eq!([usb_buf[8], usb_buf[9], usb_buf[10]], [0x08, 0, 0]);
+
+        // 2c. Non-Sony disk file `ReadFile` MUST bypass completely untouched even with `Block ALL = ON`!
+        let mut disk_buf = [0u8; 64];
+        assert_eq!(
+            unsafe { hook_read_file(h_disk, disk_buf.as_mut_ptr().cast(), 64, &mut got, std::ptr::null_mut()) },
+            1
+        );
+        assert_eq!(disk_buf[8], 0x30, "non-Sony disk ReadFile must NEVER be altered");
+        assert_eq!(disk_buf[1], 240, "non-Sony disk ReadFile bytes must stay intact");
+
+        // 3. Async `OVERLAPPED` DualSense USB `ReadFile` (`ERROR_IO_PENDING`) -> `GetOverlappedResult`:
+        //    Verifies `GetLastError() == 997` preservation AND masking when `GetOverlappedResult` completes!
+        static ASYNC_TARGET_BUF: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn mock_read_file_async(
+            _h: *mut c_void,
+            buf: *mut c_void,
+            _n: u32,
+            _bytes_read: *mut u32,
+            _ov: *mut WinOverlapped,
+        ) -> i32 {
+            ASYNC_TARGET_BUF.store(buf as usize, Ordering::Release);
+            unsafe { SetLastError(ERROR_IO_PENDING) };
+            0
+        }
+        unsafe extern "system" fn mock_get_overlapped_result(
+            _h: *mut c_void,
+            _ov: *mut WinOverlapped,
+            transferred: *mut u32,
+            _wait: i32,
+        ) -> i32 {
+            let ptr = ASYNC_TARGET_BUF.load(Ordering::Acquire) as *mut u8;
+            if !ptr.is_null() {
+                let s = unsafe { std::slice::from_raw_parts_mut(ptr, 64) };
+                s.fill(0);
+                s[0] = 0x01;
+                s[1] = 255;
+                s[2] = 0;
+                s[5] = 255;
+                s[8] = 0x00; // Pure D-Pad Up!
+                s[9] = 0x01; // L1
+                s[12] = 0x99; // USB sensor timestamp
+            }
+            if !transferred.is_null() {
+                unsafe { *transferred = 64 };
+            }
+            1
+        }
+        ORIG_READ_FILE.store(mock_read_file_async as *const () as usize, Ordering::Release);
+        ORIG_GET_OVERLAPPED_RESULT.store(
+            mock_get_overlapped_result as *const () as usize,
+            Ordering::Release,
+        );
+
+        let mut ov = WinOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset_or_ptr: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        let mut async_buf = [0u8; 64];
+        assert_eq!(
+            unsafe { hook_read_file(h_usb, async_buf.as_mut_ptr().cast(), 64, std::ptr::null_mut(), &mut ov) },
+            0
+        );
+        assert_eq!(
+            unsafe { GetLastError() },
+            ERROR_IO_PENDING,
+            "ReadFile hook MUST preserve ERROR_IO_PENDING (997)"
+        );
+        assert_eq!(PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire), 1);
+
+        let mut xfer = 0u32;
+        assert_eq!(
+            unsafe { hook_get_overlapped_result(h_usb, &mut ov, &mut xfer, 1) },
+            1
+        );
+        assert_eq!(xfer, 64);
+        assert_eq!(PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(async_buf[8], 0x08, "async OVERLAPPED USB DualSense D-Pad Up must neutralize to 0x08!");
+        assert_eq!([async_buf[1], async_buf[2], async_buf[5], async_buf[9]], [128, 128, 0, 0]);
+
+        // 4. Bluetooth DualSense `0x31` (78B) via `GetOverlappedResultEx` + exact IEEE CRC-32 recomputation!
+        unsafe extern "system" fn mock_get_overlapped_result_ex_bt31(
+            _h: *mut c_void,
+            _ov: *mut WinOverlapped,
+            transferred: *mut u32,
+            _ms: u32,
+            _alertable: i32,
+        ) -> i32 {
+            let ptr = ASYNC_TARGET_BUF.load(Ordering::Acquire) as *mut u8;
+            if !ptr.is_null() {
+                let s = unsafe { std::slice::from_raw_parts_mut(ptr, 78) };
+                s.fill(0);
+                s[0] = 0x31;
+                s[1] = 0x02; // HID data flag
+                s[2] = 255;  // LX
+                s[3] = 10;   // LY
+                s[4] = 200;  // RX
+                s[5] = 40;   // RY
+                s[6] = 250;  // L2
+                s[7] = 190;  // R2
+                s[9] = 0x20 | 0x00; // Cross + D-Pad Up
+                s[10] = 0x03; // L1 + R1
+                s[11] = 0x07; // PS + Touchpad + Mute
+                let orig_crc = sony_bt_hid_crc32(&s[..74]);
+                s[74..78].copy_from_slice(&orig_crc.to_le_bytes());
+            }
+            if !transferred.is_null() {
+                unsafe { *transferred = 78 };
+            }
+            1
+        }
+        ORIG_GET_OVERLAPPED_RESULT_EX.store(
+            mock_get_overlapped_result_ex_bt31 as *const () as usize,
+            Ordering::Release,
+        );
+
+        let mut bt_buf = [0u8; 78];
+        assert_eq!(
+            unsafe { hook_read_file(h_bt, bt_buf.as_mut_ptr().cast(), 78, std::ptr::null_mut(), &mut ov) },
+            0
+        );
+        assert_eq!(unsafe { GetLastError() }, ERROR_IO_PENDING);
+        assert_eq!(
+            unsafe { hook_get_overlapped_result_ex(h_bt, &mut ov, &mut xfer, 10, 0) },
+            1
+        );
+        assert_eq!(xfer, 78);
+        assert_eq!([bt_buf[2], bt_buf[3], bt_buf[4], bt_buf[5]], [128, 128, 128, 128]);
+        assert_eq!([bt_buf[6], bt_buf[7]], [0, 0]);
+        assert_eq!([bt_buf[9], bt_buf[10], bt_buf[11]], [0x08, 0, 0]);
+        let expected_bt31_crc = sony_bt_hid_crc32(&bt_buf[..74]);
+        let actual_bt31_crc = u32::from_le_bytes([bt_buf[74], bt_buf[75], bt_buf[76], bt_buf[77]]);
+        assert_eq!(
+            actual_bt31_crc, expected_bt31_crc,
+            "mutated BT DualSense 0x31 report MUST carry valid IEEE CRC-32 over [0xA1] + report[0..74]"
+        );
+
+        // 5. Bluetooth DS4 `0x11` (78B): clears buttons & sticks, preserves 6-bit sequence counter in `b2[2..7]`, updates CRC-32!
+        let mut ds4_bt = [0u8; 78];
+        ds4_bt[0] = 0x11;
+        ds4_bt[3] = 255; // LX
+        ds4_bt[4] = 0;   // LY
+        ds4_bt[7] = 0x20 | 0x00; // Cross + D-Pad Up
+        ds4_bt[8] = 0x02; // R1
+        ds4_bt[9] = 0xA4 | 0x03; // 6-bit seq counter `0xA4` + PS(0x01) + Touchpad(0x02)
+        ds4_bt[10] = 255; // L2
+        ds4_bt[11] = 255; // R2
+        filter_sony_hid_report_in_place(SonyHidKind::DualShock4, &mut ds4_bt);
+        assert_eq!([ds4_bt[3], ds4_bt[4], ds4_bt[5], ds4_bt[6]], [128, 128, 128, 128]);
+        assert_eq!([ds4_bt[7], ds4_bt[8], ds4_bt[9]], [0x08, 0, 0xA4]);
+        assert_eq!([ds4_bt[10], ds4_bt[11]], [0, 0]);
+        assert_eq!(
+            u32::from_le_bytes([ds4_bt[74], ds4_bt[75], ds4_bt[76], ds4_bt[77]]),
+            sony_bt_hid_crc32(&ds4_bt[..74]),
+            "mutated BT DS4 0x11 report MUST carry valid IEEE CRC-32"
+        );
+
+        // 6. `CloseHandle` cleanly evicts Sony handles AND purges any pending `OVERLAPPED` entries!
+        assert_eq!(
+            unsafe { hook_read_file(h_usb, async_buf.as_mut_ptr().cast(), 64, std::ptr::null_mut(), &mut ov) },
+            0
+        );
+        assert_eq!(PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(unsafe { hook_close_handle(h_usb) }, 1);
+        assert_eq!(lookup_sony_hid_handle(H_DS_USB), SonyHidKind::None);
+        assert_eq!(PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(unsafe { hook_close_handle(h_bt) }, 1);
+        assert_eq!(unsafe { hook_close_handle(H_DS4_ATTR as *mut c_void) }, 1);
+        assert_eq!(SONY_HID_HANDLE_COUNT.load(Ordering::Acquire), 0);
+
+        // Cleanup
+        menyoo_dx12::set_block_all_game_input_while_open(prev_block);
+        let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+        let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        ORIG_CREATE_FILE_W.store(0, Ordering::Release);
+        ORIG_HIDD_GET_ATTRIBUTES.store(0, Ordering::Release);
+        ORIG_READ_FILE.store(0, Ordering::Release);
+        ORIG_GET_OVERLAPPED_RESULT.store(0, Ordering::Release);
+        ORIG_GET_OVERLAPPED_RESULT_EX.store(0, Ordering::Release);
+        ORIG_CLOSE_HANDLE.store(0, Ordering::Release);
+        reset_direct_hid_tracking_tables();
         clear_all_swallowed_input_bitmaps();
         let _ = std::fs::remove_dir_all(&tmp);
     }

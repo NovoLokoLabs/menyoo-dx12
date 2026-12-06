@@ -2123,6 +2123,25 @@ pub struct RvaTable {
     pub wep_group_unarmed: u32,
     // Schema v32 (v3.1.3): Motorbike Seatbelt (`SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE` core)
     pub fn_set_ped_can_be_knocked_off_vehicle: u64,
+    // Schema v33 (v3.1.4): Native Vehicle Camera Auto-Center & Standalone Co-Op Vehicle Creation
+    pub veh_cam_autocenter_base: u64,
+    pub veh_cam_autocenter_air: u64,
+    pub fn_veh_params_ctor: u64,
+    pub fn_veh_params_dtor: u64,
+    // Schema v34 (v3.1.4): Explicit-Slot Cash (Wallet/ATM/Safe/Holding) & Zero-Leak Co-Op Entity Teardown
+    pub cash_safe_slot: u32,
+    pub cash_holding_slot: u32,
+    pub cash_atm_alt_slot: u32,
+    pub inv_empty_guid: u64,
+    pub fn_inv_lookup_slot_def: u64,
+    pub fn_inv_find_slots_for_item: u64,
+    pub fn_inv_get_root_guid: u64,
+    pub fn_inv_add_req_ctor: u64,
+    pub fn_inv_submit_single_req: u64,
+    pub fn_inv_add_req_dtor: u64,
+    pub fn_destroy_vehicle_now: u64,
+    pub fn_destroy_ped_deferred: u64,
+    pub fn_delete_vehicle_helper: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -3471,6 +3490,26 @@ impl RvaTable {
         // Schema v32 (v3.1.3): Motorbike Seatbelt (`SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE` core)
         t.fn_set_ped_can_be_knocked_off_vehicle =
             parse_json_hex(&text, "set_ped_can_be_knocked_off_vehicle").unwrap_or(0);
+        // Schema v33 (v3.1.4): Native Vehicle Camera Auto-Center & Standalone Co-Op Vehicle Creation
+        t.veh_cam_autocenter_base = parse_json_hex(&text, "veh_cam_autocenter_base").unwrap_or(0);
+        t.veh_cam_autocenter_air = parse_json_hex(&text, "veh_cam_autocenter_air").unwrap_or(0);
+        t.fn_veh_params_ctor = parse_json_hex(&text, "veh_params_ctor").unwrap_or(0);
+        t.fn_veh_params_dtor = parse_json_hex(&text, "veh_params_dtor").unwrap_or(0);
+        // Schema v34 (v3.1.4): Explicit-Slot Cash & Zero-Leak Co-Op Entity Teardown
+        t.cash_safe_slot = parse_json_hex(&text, "cash_safe_slot").unwrap_or(0) as u32;
+        t.cash_holding_slot = parse_json_hex(&text, "cash_holding_slot").unwrap_or(0) as u32;
+        t.cash_atm_alt_slot = parse_json_hex(&text, "cash_atm_alt_slot").unwrap_or(0) as u32;
+        t.inv_empty_guid = parse_json_hex(&text, "inv_empty_guid").unwrap_or(0);
+        t.fn_inv_lookup_slot_def = parse_json_hex(&text, "inv_lookup_slot_def").unwrap_or(0);
+        t.fn_inv_find_slots_for_item =
+            parse_json_hex(&text, "inv_find_slots_for_item").unwrap_or(0);
+        t.fn_inv_get_root_guid = parse_json_hex(&text, "inv_get_root_guid").unwrap_or(0);
+        t.fn_inv_add_req_ctor = parse_json_hex(&text, "inv_add_req_ctor").unwrap_or(0);
+        t.fn_inv_submit_single_req = parse_json_hex(&text, "inv_submit_single_req").unwrap_or(0);
+        t.fn_inv_add_req_dtor = parse_json_hex(&text, "inv_add_req_dtor").unwrap_or(0);
+        t.fn_destroy_vehicle_now = parse_json_hex(&text, "destroy_vehicle_now").unwrap_or(0);
+        t.fn_destroy_ped_deferred = parse_json_hex(&text, "destroy_ped_deferred").unwrap_or(0);
+        t.fn_delete_vehicle_helper = parse_json_hex(&text, "delete_vehicle_helper").unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -4538,11 +4577,48 @@ impl RvaTable {
             u64::from(self.wep_group_melee),
             u64::from(self.wep_group_unarmed),
             self.fn_set_ped_can_be_knocked_off_vehicle,
+            self.veh_cam_autocenter_base,
+            self.veh_cam_autocenter_air,
+            self.fn_veh_params_ctor,
+            self.fn_veh_params_dtor,
+            u64::from(self.cash_safe_slot),
+            u64::from(self.cash_holding_slot),
+            u64::from(self.cash_atm_alt_slot),
+            self.inv_empty_guid,
+            self.fn_inv_lookup_slot_def,
+            self.fn_inv_find_slots_for_item,
+            self.fn_inv_get_root_guid,
+            self.fn_inv_add_req_ctor,
+            self.fn_inv_submit_single_req,
+            self.fn_inv_add_req_dtor,
+            self.fn_destroy_vehicle_now,
+            self.fn_destroy_ped_deferred,
+            self.fn_delete_vehicle_helper,
         ]
         .into_iter()
         .filter(|&v| v != 0)
         .count()
     }
+}
+
+/// Returns `true` when the live vehicle pool has at least `min_free` free slots available
+/// (or when pool telemetry RVAs are unavailable). Prevents overflowing `g_VehiclePool` on spawns.
+pub fn vehicle_pool_has_headroom(base: u64, rvas: &RvaTable, min_free: u32) -> bool {
+    if base == 0 || !rvas.loaded || rvas.vehicle_pool == 0 {
+        return true;
+    }
+    let Some(pool) = safe_read::<u64>((base + rvas.vehicle_pool) as usize) else {
+        return true;
+    };
+    if pool <= 0x10000 {
+        return true;
+    }
+    let max_c = safe_read::<u32>((pool + rvas.pool_max_count) as usize).unwrap_or(0);
+    let act_c = safe_read::<u32>((pool + rvas.pool_active_count) as usize).unwrap_or(0);
+    if max_c == 0 {
+        return true;
+    }
+    max_c.saturating_sub(act_c) >= min_free
 }
 
 fn parse_all_json_hex_pairs(text: &str) -> std::collections::HashMap<String, u64> {
@@ -4783,11 +4859,23 @@ pub fn save_favourites(stuff_dir: &Path, favs: &[SavedCoord]) -> std::io::Result
     std::fs::create_dir_all(stuff_dir)?;
     let mut text = String::from("; Menyoo PC — Saved Teleport Favourites\n[favourites]\n");
     for fav in favs {
-        let clean_name = fav.name.replace('=', "-").replace('\n', " ");
-        text.push_str(&format!(
-            "{clean_name} = {:.2}, {:.2}, {:.2}\n",
-            fav.coords[0], fav.coords[1], fav.coords[2]
-        ));
+        let mut clean_name = fav
+            .name
+            .replace('=', "-")
+            .replace(['\r', '\n'], " ")
+            .trim()
+            .to_owned();
+        while clean_name.starts_with([';', '#', '[']) {
+            clean_name.remove(0);
+            clean_name = clean_name.trim_start().to_owned();
+        }
+        if clean_name.is_empty() {
+            clean_name = "Saved Spot".to_owned();
+        }
+        let x = if fav.coords[0].is_finite() { fav.coords[0] } else { 0.0 };
+        let y = if fav.coords[1].is_finite() { fav.coords[1] } else { 0.0 };
+        let z = if fav.coords[2].is_finite() { fav.coords[2] } else { 0.0 };
+        text.push_str(&format!("{clean_name} = {x:.2}, {y:.2}, {z:.2}\n"));
     }
     std::fs::write(stuff_dir.join("Favourites.ini"), text)
 }
@@ -5216,7 +5304,7 @@ pub fn poll_world_telemetry(base: u64, rvas: &RvaTable) -> WorldTelemetry {
     // Overlay telemetry ALWAYS uses the fast O(1) scalar waypoint/pin path (Priorities 1-3, 5-7,
     // < 0.01 ms; skips both the 256-group POI Swiss-table and 16k-slot `g_BlipPool` on the overlay thread!).
     if let Some((wp, _)) =
-        read_active_waypoint_with_reader(&mut reader, base, rvas, false, None, false, None)
+        read_active_waypoint_with_reader(&mut reader, base, rvas, false, None, false, None, false)
     {
         out.waypoint_xyz = Some(wp);
     }
@@ -5632,57 +5720,103 @@ pub struct BodyMorphAxes {
     pub presets: Vec<BodyMorphPreset>,
 }
 
-/// Dynamically partitions `body_morph_table` presets into Fat, Belly, and Muscle morph groups
-/// with zero hardcoded hashes.
-pub fn classify_body_morph_axes(base: u64, rvas: &RvaTable) -> BodyMorphAxes {
-    let presets = read_body_morph_presets(base, rvas);
+/// Cleanly partitions external `names::body_morphs()` catalog entries into exact Muscle (12),
+/// Belly (1), and Fat (11) expression axes with zero hardcoded hashes (preventing belly weight
+/// from ever being misclassified into `muscle_ids`).
+pub(crate) fn partition_body_morph_axes_from_catalog(
+    morphs: &[crate::names::BodyMorphEntry],
+) -> BodyMorphAxes {
     let mut axes = BodyMorphAxes::default();
-    if presets.is_empty() {
-        return axes;
-    }
-    // Track (id, min_val, max_val, max_vals_len) across all live presets.
-    let mut stats: Vec<(u32, f32, f32, usize)> = Vec::new();
-    for pr in &presets {
-        for (ch, id, vals) in &pr.morphs {
-            if *ch != 0 || *id == 0 {
-                continue;
+    for m in morphs {
+        if m.expr_hash == 0 {
+            continue;
+        }
+        if !axes.all_ids.contains(&m.expr_hash) {
+            axes.all_ids.push(m.expr_hash);
+        }
+        let low = m.name.to_ascii_lowercase();
+        if low.contains("belly") || low.contains("stomach") {
+            if !axes.belly_ids.contains(&m.expr_hash) {
+                axes.belly_ids.push(m.expr_hash);
             }
-            let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
-            for &v in vals {
-                if v < mn {
-                    mn = v;
-                }
-                if v > mx {
-                    mx = v;
-                }
+        } else if (m.min + 0.5).abs() < 0.05 {
+            if !axes.muscle_ids.contains(&m.expr_hash) {
+                axes.muscle_ids.push(m.expr_hash);
             }
-            if !mn.is_finite() {
-                mn = 0.0;
-                mx = 0.0;
-            }
-            if let Some(entry) = stats.iter_mut().find(|e| e.0 == *id) {
-                if mn < entry.1 {
-                    entry.1 = mn;
-                }
-                if mx > entry.2 {
-                    entry.2 = mx;
-                }
-                if vals.len() > entry.3 {
-                    entry.3 = vals.len();
-                }
-            } else {
-                stats.push((*id, mn, mx, vals.len()));
+        } else if (m.min + 1.0).abs() < 0.05
+            && !low.contains("breasts")
+            && !low.contains("cleavage")
+            && !low.contains("buttocks size")
+        {
+            if !axes.fat_ids.contains(&m.expr_hash) {
+                axes.fat_ids.push(m.expr_hash);
             }
         }
     }
-    for (id, mn, mx, max_len) in stats {
-        axes.all_ids.push(id);
-        if max_len > 1 {
-            axes.belly_ids.push(id);
-        } else if mn <= -0.90 && mx >= 0.90 {
-            axes.fat_ids.push(id);
-        } else if mn >= -0.05 && mx >= 0.90 {
-            axes.muscle_ids.push(id);
+    axes
+}
+
+/// Dynamically partitions `names::body_morphs()` + `body_morph_table` presets into exact Fat,
+/// Belly, and Muscle morph groups with zero hardcoded hashes.
+pub fn classify_body_morph_axes(base: u64, rvas: &RvaTable) -> BodyMorphAxes {
+    let presets = read_body_morph_presets(base, rvas);
+    let catalog_morphs = crate::names::body_morphs();
+    let mut axes = partition_body_morph_axes_from_catalog(&catalog_morphs);
+    let have_catalog = !axes.muscle_ids.is_empty() && !axes.fat_ids.is_empty();
+
+    if !presets.is_empty() {
+        // Track (id, min_val, max_val, max_vals_len) across all live presets.
+        let mut stats: Vec<(u32, f32, f32, usize)> = Vec::new();
+        for pr in &presets {
+            for (ch, id, vals) in &pr.morphs {
+                if *ch != 0 || *id == 0 {
+                    continue;
+                }
+                let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &v in vals {
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                if !mn.is_finite() {
+                    mn = 0.0;
+                    mx = 0.0;
+                }
+                if let Some(entry) = stats.iter_mut().find(|e| e.0 == *id) {
+                    if mn < entry.1 {
+                        entry.1 = mn;
+                    }
+                    if mx > entry.2 {
+                        entry.2 = mx;
+                    }
+                    if vals.len() > entry.3 {
+                        entry.3 = vals.len();
+                    }
+                } else {
+                    stats.push((*id, mn, mx, vals.len()));
+                }
+            }
+        }
+        for (id, mn, mx, max_len) in stats {
+            if !axes.all_ids.contains(&id) {
+                axes.all_ids.push(id);
+            }
+            if !have_catalog {
+                if max_len > 1 {
+                    if !axes.belly_ids.contains(&id) {
+                        axes.belly_ids.push(id);
+                    }
+                } else if mn <= -0.90 && mx >= 0.90 {
+                    if !axes.fat_ids.contains(&id) {
+                        axes.fat_ids.push(id);
+                    }
+                } else if mn >= -0.05 && mx >= 0.90 && !axes.muscle_ids.contains(&id) {
+                    axes.muscle_ids.push(id);
+                }
+            }
         }
     }
     axes.presets = presets;
@@ -6574,14 +6708,14 @@ pub fn read_pausemap_poi_marker(base: u64, rvas: &RvaTable) -> Option<[f32; 3]> 
 
 pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
     let mut reader = FastSafeReader::new();
-    read_active_waypoint_with_reader(&mut reader, base, rvas, true, None, true, None)
+    read_active_waypoint_with_reader(&mut reader, base, rvas, true, None, true, None, false)
 }
 
 /// Fast O(1) scalar waypoint/pin query skipping both the 256-group `g_map_marker_mgr` Swiss-table
 /// and the 16k-slot `g_BlipPool` fallback (`< 0.02 ms`; ideal for HUD polling & high-frequency Auto-TP!).
 pub fn read_active_waypoint_fast(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
     let mut reader = FastSafeReader::new();
-    read_active_waypoint_with_reader(&mut reader, base, rvas, false, None, false, None)
+    read_active_waypoint_with_reader(&mut reader, base, rvas, false, None, false, None, false)
 }
 
 static POI_GROUP_CUR_BUDGETED: std::sync::atomic::AtomicU32 =
@@ -6604,9 +6738,37 @@ pub fn read_active_waypoint_budgeted(
         Some((&POI_GROUP_CUR_BUDGETED, 8)),
         true,
         Some((cursor, max_blip_slots)),
+        false,
     )
 }
 
+/// Ultra-lightweight player-placed-waypoint-only step for continuous `Auto-Teleport To Waypoint`
+/// (`< 0.15 ms` avg, `0` spikes `> 2 ms`!): skips passive scripted mission GPS blips and strictly
+/// separates `<= 4`-group POI Swiss-table scans from `<= 8`-slot `g_BlipPool` scans onto disjoint ticks!
+pub fn read_active_waypoint_user_step(
+    base: u64,
+    rvas: &RvaTable,
+    poi_cursor: &std::sync::atomic::AtomicU32,
+    max_poi_groups: u32,
+    blip_cursor: &std::sync::atomic::AtomicU32,
+    max_blip_slots: u32,
+    scan_poi: bool,
+    scan_blip: bool,
+) -> Option<([f32; 3], bool)> {
+    let mut reader = FastSafeReader::new();
+    read_active_waypoint_with_reader(
+        &mut reader,
+        base,
+        rvas,
+        scan_poi,
+        scan_poi.then_some((poi_cursor, max_poi_groups.clamp(1, 16))),
+        scan_blip,
+        scan_blip.then_some((blip_cursor, max_blip_slots.clamp(1, 32))),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_active_waypoint_with_reader(
     reader: &mut FastSafeReader,
     base: u64,
@@ -6615,6 +6777,7 @@ fn read_active_waypoint_with_reader(
     poi_budget: Option<(&std::sync::atomic::AtomicU32, u32)>,
     scan_blip_pool: bool,
     blip_budget: Option<(&std::sync::atomic::AtomicU32, u32)>,
+    user_pins_only: bool,
 ) -> Option<([f32; 3], bool)> {
     if base == 0 || !rvas.loaded {
         return None;
@@ -6704,7 +6867,8 @@ fn read_active_waypoint_with_reader(
     {
         return Some(([v[0], v[1], v[2]], true));
     }
-    if rvas.gps_waypoint_active != 0
+    if !user_pins_only
+        && rvas.gps_waypoint_active != 0
         && rvas.gps_waypoint_pos != 0
         && reader
             .read::<u8>((base + rvas.gps_waypoint_active) as usize)
@@ -6775,7 +6939,9 @@ fn read_active_waypoint_with_reader(
                     }
                 }
             }
-            if let Some(p) = attached_routed {
+            if !user_pins_only
+                && let Some(p) = attached_routed
+            {
                 return Some((p, false));
             }
         }
@@ -6787,8 +6953,20 @@ fn read_active_waypoint_with_reader(
     {
         return Some((pos, true));
     }
-    let player_xy = if (rvas.map_focus_priority != 0 || rvas.map_target_mode != 0)
-        && rvas.local_player_ped != 0
+    let focus_active = rvas.map_focus_priority != 0
+        && rvas.map_focus_pos != 0
+        && reader
+            .read::<i32>((base + rvas.map_focus_priority) as usize)
+            .unwrap_or(0)
+            > 0;
+    let target_active = rvas.map_target_mode != 0
+        && rvas.map_target_pos != 0
+        && reader.read::<i32>((base + rvas.map_target_mode) as usize) == Some(2);
+    if !focus_active && !target_active {
+        return None;
+    }
+    // Lazy player position read — ONLY when focus/target cursor is actually active!
+    let player_xy = if rvas.local_player_ped != 0
         && let Some(ped) = reader.read::<u64>((base + rvas.local_player_ped) as usize)
         && ped > 0x10000
     {
@@ -6803,21 +6981,14 @@ fn read_active_waypoint_with_reader(
             true
         }
     };
-    if rvas.map_focus_priority != 0
-        && rvas.map_focus_pos != 0
-        && reader
-            .read::<i32>((base + rvas.map_focus_priority) as usize)
-            .unwrap_or(0)
-            > 0
+    if focus_active
         && let Some(v) = reader.read::<[f32; 4]>((base + rvas.map_focus_pos) as usize)
         && valid_xy(v)
         && far_from_player(v)
     {
         return Some(([v[0], v[1], v[2]], true));
     }
-    if rvas.map_target_mode != 0
-        && rvas.map_target_pos != 0
-        && reader.read::<i32>((base + rvas.map_target_mode) as usize) == Some(2)
+    if target_active
         && let Some(v) = reader.read::<[f32; 4]>((base + rvas.map_target_pos) as usize)
         && valid_xy(v)
         && far_from_player(v)
@@ -10299,11 +10470,11 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         veh.mod_kit,
         mods_json,
         veh.mod_bits_mask,
-        veh.dirt_level.clamp(0.0, 1.0),
+        if veh.dirt_level.is_finite() { veh.dirt_level } else { 0.0 }.clamp(0.0, 1.0),
         veh.invincible,
         veh.bulletproof_tires,
         veh.drift_mode,
-        veh.power_mult.clamp(0.5, 10.0),
+        if veh.power_mult.is_finite() { veh.power_mult } else { 1.0 }.clamp(0.5, 10.0),
         plate,
         veh.window_tint,
         veh.neon_enabled,
@@ -10312,11 +10483,11 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         veh.neon_rgb[2],
         veh.neon_channels,
         veh.extras_mask,
-        veh.gloss.clamp(0.0, 1.0),
+        if veh.gloss.is_finite() { veh.gloss } else { 0.5 }.clamp(0.0, 1.0),
         veh.livery,
-        veh.fuel_rate.clamp(0.0, 5.0),
+        if veh.fuel_rate.is_finite() { veh.fuel_rate } else { 1.0 }.clamp(0.0, 5.0),
         veh.driving_style,
-        veh.grip_mult.clamp(0.25, 2.50),
+        if veh.grip_mult.is_finite() { veh.grip_mult } else { 1.0 }.clamp(0.25, 2.50),
         veh.disable_clone_key,
         veh.disable_tracker,
     );
@@ -10476,24 +10647,25 @@ fn save_spooner_scene_in_folder(
     let dir = stuff_dir.join(folder);
     std::fs::create_dir_all(&dir)?;
     let mut json = format!("{{\n  \"name\": \"{stem}\",\n  \"entities\": [\n");
+    let fin = |v: f32, d: f32| if v.is_finite() { v } else { d };
     for (i, e) in scene.entities.iter().enumerate() {
         let comma = if i + 1 < scene.entities.len() { "," } else { "" };
         json.push_str(&format!(
             "    {{\"kind\": {}, \"hash64\": \"0x{:016x}\", \"pos\": [{:.3}, {:.3}, {:.3}], \"right\": [{:.4}, {:.4}, {:.4}], \"forward\": [{:.4}, {:.4}, {:.4}], \"up\": [{:.4}, {:.4}, {:.4}], \"frozen\": {}, \"invincible\": {}, \"attach_target\": {}, \"attach_bone\": {}, \"attach_offset\": [{:.3}, {:.3}, {:.3}], \"attach_rot\": [{:.2}, {:.2}, {:.2}], \"alpha\": {}, \"scale\": {:.3}, \"collision\": {}}}{comma}\n",
             e.kind,
             e.hash64,
-            e.pos[0], e.pos[1], e.pos[2],
-            e.right[0], e.right[1], e.right[2],
-            e.forward[0], e.forward[1], e.forward[2],
-            e.up[0], e.up[1], e.up[2],
+            fin(e.pos[0], 0.0), fin(e.pos[1], 0.0), fin(e.pos[2], 0.0),
+            fin(e.right[0], 1.0), fin(e.right[1], 0.0), fin(e.right[2], 0.0),
+            fin(e.forward[0], 0.0), fin(e.forward[1], 1.0), fin(e.forward[2], 0.0),
+            fin(e.up[0], 0.0), fin(e.up[1], 0.0), fin(e.up[2], 1.0),
             e.frozen,
             e.invincible,
             e.attach_target,
             e.attach_bone,
-            e.attach_offset[0], e.attach_offset[1], e.attach_offset[2],
-            e.attach_rot[0], e.attach_rot[1], e.attach_rot[2],
+            fin(e.attach_offset[0], 0.0), fin(e.attach_offset[1], 1.8), fin(e.attach_offset[2], 0.5),
+            fin(e.attach_rot[0], 0.0), fin(e.attach_rot[1], 0.0), fin(e.attach_rot[2], 0.0),
             e.alpha,
-            e.scale.clamp(0.2, 5.0),
+            fin(e.scale, 1.0).clamp(0.2, 5.0),
             e.collision,
         ));
     }
@@ -10518,6 +10690,9 @@ fn load_spooner_scene_in_folder(
     let rest = &text[arr_pos..];
     let open = rest.find('[')?;
     let close = rest.rfind(']')?;
+    if close <= open {
+        return None;
+    }
     let slice = &rest[open + 1..close];
     let mut entities = Vec::new();
     for entry in slice.split('{').skip(1) {
@@ -10585,12 +10760,16 @@ pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()
         if i > 0 {
             morphs_json.push_str(", ");
         }
+        let safe_val = if val.is_finite() { val } else { 0.0 }.clamp(-2.0, 2.5);
         morphs_json.push_str(&format!(
             "{{\"expr\": \"0x{expr_h:08x}\", \"val\": {:.3}}}",
-            val.clamp(-2.0, 2.5)
+            safe_val
         ));
     }
     morphs_json.push(']');
+    let safe_fat = if outfit.body_fat.is_finite() { outfit.body_fat } else { 0.0 }.clamp(0.0, 1.0);
+    let safe_muscle = if outfit.body_muscle.is_finite() { outfit.body_muscle } else { 0.0 }.clamp(0.0, 1.0);
+    let safe_scale = if outfit.player_scale.is_finite() { outfit.player_scale } else { 1.0 }.clamp(0.45, 2.00);
     let json = format!(
         "{{\n  \"name\": \"{stem}\",\n  \"seed\": {},\n  \"outfit_handle\": \"0x{:08x}\",\n  \"base_outfit_hash\": \"0x{:08x}\",\n  \"metaped_type\": {},\n  \"items\": {},\n  \"body_fat\": {:.3},\n  \"body_muscle\": {:.3},\n  \"body_height_cm\": {},\n  \"player_scale\": {:.3},\n  \"granular_morphs\": {}\n}}\n",
         outfit.seed,
@@ -10598,10 +10777,10 @@ pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()
         outfit.outfit_handle,
         outfit.metaped_type,
         items_json,
-        outfit.body_fat.clamp(0.0, 1.0),
-        outfit.body_muscle.clamp(0.0, 1.0),
+        safe_fat,
+        safe_muscle,
         outfit.body_height_cm.clamp(120, 240),
-        outfit.player_scale.clamp(0.45, 2.00),
+        safe_scale,
         morphs_json,
     );
     std::fs::write(dir.join(format!("{stem}.json")), json)
@@ -10653,6 +10832,9 @@ pub fn load_teleport_bookmarks(stuff_dir: &Path) -> Vec<TeleportBookmark> {
     let Some(close) = rest.rfind(']') else {
         return Vec::new();
     };
+    if close <= open {
+        return Vec::new();
+    }
     let slice = &rest[open + 1..close];
     let mut out = Vec::new();
     for entry in slice.split('{').skip(1) {
@@ -10690,12 +10872,16 @@ pub fn save_teleport_bookmarks(
     for (i, bm) in bookmarks.iter().enumerate() {
         let comma = if i + 1 < bookmarks.len() { "," } else { "" };
         let name_esc = escape_json_str(bm.name.trim());
+        let x = if bm.x.is_finite() { bm.x } else { 0.0 };
+        let y = if bm.y.is_finite() { bm.y } else { 0.0 };
+        let z = if bm.z.is_finite() { bm.z } else { 0.0 };
+        let hdg = if bm.heading_deg.is_finite() {
+            bm.heading_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
         json.push_str(&format!(
-            "    {{\"name\": \"{name_esc}\", \"x\": {:.3}, \"y\": {:.3}, \"z\": {:.3}, \"heading_deg\": {:.1}}}{comma}\n",
-            bm.x,
-            bm.y,
-            bm.z,
-            bm.heading_deg.rem_euclid(360.0),
+            "    {{\"name\": \"{name_esc}\", \"x\": {x:.3}, \"y\": {y:.3}, \"z\": {z:.3}, \"heading_deg\": {hdg:.1}}}{comma}\n",
         ));
     }
     json.push_str("  ]\n}\n");
@@ -12141,5 +12327,203 @@ mod tests {
         assert_eq!(leg.mod_bits_mask, 0);
         assert!(!leg.bulletproof_tires && !leg.drift_mode);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v314_user_waypoint_skips_passive_gps_and_serialization_hardening() {
+        use std::sync::atomic::AtomicU32;
+
+        // 1. `read_active_waypoint_user_step` skips passive mission `gps_waypoint_active` so Auto-TP
+        //    never triggers false story-objective teleports, while accepting real player waypoints!
+        let mut fake_mem = vec![0u8; 0x400];
+        let base = fake_mem.as_ptr() as u64;
+        let mut r = RvaTable::default();
+        r.loaded = true;
+        r.gps_waypoint_active = 0x10;
+        r.gps_waypoint_pos = 0x20;
+        r.waypoint_active = 0x40;
+        r.waypoint_pos = 0x50;
+        fake_mem[0x10] = 1; // passive mission GPS active
+        fake_mem[0x20..0x24].copy_from_slice(&321.5f32.to_le_bytes());
+        fake_mem[0x24..0x28].copy_from_slice(&(-654.25f32).to_le_bytes());
+        fake_mem[0x28..0x2C].copy_from_slice(&12.0f32.to_le_bytes());
+
+        let poi_cur = AtomicU32::new(0);
+        let blip_cur = AtomicU32::new(0);
+        assert_eq!(
+            read_active_waypoint_user_step(base, &r, &poi_cur, 4, &blip_cur, 8, false, false),
+            None,
+            "Auto-TP user-only step must ignore passive mission gps_waypoint_active!"
+        );
+        // Full manual waypoint reader still sees it cleanly.
+        assert_eq!(
+            read_active_waypoint(base, &r),
+            Some(([321.5, -654.25, 12.0], false))
+        );
+
+        // Now activate real player-placed waypoint -> Auto-TP user-only step returns it immediately!
+        fake_mem[0x40] = 1;
+        fake_mem[0x50..0x54].copy_from_slice(&111.0f32.to_le_bytes());
+        fake_mem[0x54..0x58].copy_from_slice(&222.0f32.to_le_bytes());
+        fake_mem[0x58..0x5C].copy_from_slice(&5.0f32.to_le_bytes());
+        assert_eq!(
+            read_active_waypoint_user_step(base, &r, &poi_cur, 4, &blip_cur, 8, false, false),
+            Some(([111.0, 222.0, 5.0], true))
+        );
+
+        // 2. `save_favourites` sanitizes `\r`, `\n`, `=`, leading `;`/`#`/`[` and non-finite coords!
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v314_ser_hardening_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let favs = vec![
+            SavedCoord {
+                name: "[#; Home=Spot\r\nExtra".into(),
+                coords: [12.5, f32::NAN, -8.25],
+            },
+            SavedCoord {
+                name: ";;;###".into(),
+                coords: [1.0, 2.0, 3.0],
+            },
+        ];
+        save_favourites(&dir, &favs).expect("save hardened favourites");
+        let reloaded = load_favourites(&dir);
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].name, "Home-Spot  Extra");
+        assert_eq!(reloaded[0].coords, [12.5, 0.0, -8.25]);
+        assert_eq!(reloaded[1].name, "Saved Spot");
+
+        // 3. Inverted bracket malformed JSON in Spooner / Teleport Bookmarks never panics!
+        std::fs::create_dir_all(dir.join("Spooner")).expect("mkdir spooner");
+        std::fs::write(
+            dir.join("Spooner").join("Corrupt.json"),
+            "{\"name\": \"Corrupt\", \"entities\": ] [ }",
+        )
+        .expect("write corrupt spooner");
+        assert!(load_spooner_scene(&dir, "Corrupt").is_none());
+        std::fs::write(
+            dir.join("teleports.json"),
+            "{\"bookmarks\": ] [ }",
+        )
+        .expect("write corrupt bookmarks");
+        assert!(load_teleport_bookmarks(&dir).is_empty());
+
+        // 4. NaN-safe Spooner & Outfit save roundtrips cleanly without writing literal `NaN`!
+        let nan_scene = SavedSpoonerScene {
+            name: "NanSafeScene".into(),
+            entities: vec![SavedSpoonerEntity {
+                kind: 0,
+                hash64: 0x1234_5678,
+                pos: [f32::NAN, 5.0, f32::INFINITY],
+                right: [f32::NAN, 0.0, 0.0],
+                forward: [0.0, 1.0, 0.0],
+                up: [0.0, 0.0, 1.0],
+                frozen: true,
+                invincible: false,
+                attach_target: 0,
+                attach_bone: 0,
+                attach_offset: [0.0, f32::NAN, 0.5],
+                attach_rot: [0.0, 0.0, f32::NEG_INFINITY],
+                alpha: 255,
+                scale: f32::NAN,
+                collision: true,
+            }],
+        };
+        save_spooner_scene(&dir, &nan_scene).expect("save nan-safe spooner");
+        let loaded_scene = load_spooner_scene(&dir, "NanSafeScene").expect("reload nan-safe spooner");
+        assert_eq!(loaded_scene.entities.len(), 1);
+        assert_eq!(loaded_scene.entities[0].pos, [0.0, 5.0, 0.0]);
+        assert!((loaded_scene.entities[0].scale - 1.0).abs() < 1e-4);
+
+        let nan_outfit = SavedOutfit {
+            name: "NanSafeOutfit".into(),
+            seed: 7,
+            outfit_handle: 0xAA,
+            metaped_type: 0,
+            items: vec![(0x11, 0x22)],
+            body_fat: f32::NAN,
+            body_muscle: f32::INFINITY,
+            body_height_cm: 180,
+            player_scale: f32::NAN,
+            granular_morphs: vec![(0x99, f32::NAN)],
+        };
+        save_outfit(&dir, &nan_outfit).expect("save nan-safe outfit");
+        let loaded_outfit = load_outfit(&dir, "NanSafeOutfit").expect("reload nan-safe outfit");
+        assert!((loaded_outfit.body_fat - 0.0).abs() < 1e-4);
+        assert!((loaded_outfit.body_muscle - 0.0).abs() < 1e-4);
+        assert!((loaded_outfit.player_scale - 1.0).abs() < 1e-4);
+        assert_eq!(loaded_outfit.granular_morphs, vec![(0x99, 0.0)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v314_schema_v34_rvas_and_body_morph_axis_partition() {
+        let json = r#"{
+            "globals": {
+                "cash_safe_slot": "0x11111111",
+                "cash_holding_slot": "0x22222222",
+                "cash_atm_alt_slot": "0x33333333",
+                "inv_empty_guid": "0x01001000"
+            },
+            "functions": {
+                "inv_lookup_slot_def": "0x01002000",
+                "inv_find_slots_for_item": "0x01002100",
+                "inv_get_root_guid": "0x01002200",
+                "inv_add_req_ctor": "0x01002300",
+                "inv_submit_single_req": "0x01002400",
+                "inv_add_req_dtor": "0x01002500",
+                "destroy_vehicle_now": "0x01003000",
+                "destroy_ped_deferred": "0x01003100",
+                "delete_vehicle_helper": "0x01003200"
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v34_rva_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir v34 test");
+        std::fs::write(dir.join("rvas.json"), "{}").expect("write empty rvas.json");
+        let base_count = RvaTable::load(&dir).populated_count();
+        std::fs::write(dir.join("rvas.json"), json).expect("write rvas.json");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(t.cash_safe_slot, 0x1111_1111);
+        assert_eq!(t.cash_holding_slot, 0x2222_2222);
+        assert_eq!(t.cash_atm_alt_slot, 0x3333_3333);
+        assert_eq!(t.inv_empty_guid, 0x0100_1000);
+        assert_eq!(t.fn_inv_lookup_slot_def, 0x0100_2000);
+        assert_eq!(t.fn_inv_find_slots_for_item, 0x0100_2100);
+        assert_eq!(t.fn_inv_get_root_guid, 0x0100_2200);
+        assert_eq!(t.fn_inv_add_req_ctor, 0x0100_2300);
+        assert_eq!(t.fn_inv_submit_single_req, 0x0100_2400);
+        assert_eq!(t.fn_inv_add_req_dtor, 0x0100_2500);
+        assert_eq!(t.fn_destroy_vehicle_now, 0x0100_3000);
+        assert_eq!(t.fn_destroy_ped_deferred, 0x0100_3100);
+        assert_eq!(t.fn_delete_vehicle_helper, 0x0100_3200);
+        assert_eq!(t.populated_count(), base_count + 13);
+
+        // Verify Belly / Stomach NEVER lands in muscle_ids, aesthetic bust/glute morphs stay out of fat_ids!
+        let sample = vec![
+            crate::names::BodyMorphEntry { region: "Belly".into(), name: "Belly / Stomach Size".into(), expr_hash: 0xAA01, min: -1.0, max: 1.5 },
+            crate::names::BodyMorphEntry { region: "Belly".into(), name: "Abs / Core Muscle".into(), expr_hash: 0xBB01, min: -0.5, max: 1.5 },
+            crate::names::BodyMorphEntry { region: "Back".into(), name: "Back / Lats Muscle".into(), expr_hash: 0xBB02, min: -0.5, max: 1.5 },
+            crate::names::BodyMorphEntry { region: "Arms".into(), name: "Upper Arms / Biceps".into(), expr_hash: 0xBB03, min: -0.5, max: 1.5 },
+            crate::names::BodyMorphEntry { region: "Chest".into(), name: "Chest Weight".into(), expr_hash: 0xCC01, min: -1.0, max: 1.5 },
+            crate::names::BodyMorphEntry { region: "Chest".into(), name: "Breasts Size".into(), expr_hash: 0xDD01, min: -1.0, max: 1.5 },
+            crate::names::BodyMorphEntry { region: "Glutes".into(), name: "Buttocks Size".into(), expr_hash: 0xDD02, min: -1.0, max: 1.5 },
+        ];
+        let axes = partition_body_morph_axes_from_catalog(&sample);
+        assert_eq!(axes.belly_ids, vec![0xAA01]);
+        assert_eq!(axes.muscle_ids, vec![0xBB01, 0xBB02, 0xBB03]);
+        assert!(!axes.muscle_ids.contains(&0xAA01));
+        assert_eq!(axes.fat_ids, vec![0xCC01]);
+        assert_eq!(axes.all_ids.len(), 7);
     }
 }

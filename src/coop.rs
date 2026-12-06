@@ -215,12 +215,16 @@ pub struct RemotePeerRenderState {
     pub ped_model: u64,
     pub interp_pos: [f32; 3],
     pub interp_heading_deg: f32,
+    pub vel: [f32; 3],
     pub in_vehicle: bool,
     pub veh_model: u64,
     pub interp_veh_pos: [f32; 3],
     pub interp_veh_heading_deg: f32,
+    pub weapon_hash: u32,
+    pub applied_weapon_hash: u32,
     pub spawned_ped_ptr: u64,
     pub spawned_veh_ptr: u64,
+    pub spawned_veh_model: u64,
 }
 
 /// Actions emitted by `tick_network_and_peers` for `hook.rs` to synchronize world entities & weather/time.
@@ -288,8 +292,11 @@ struct RemotePeer {
     last_veh_heading_deg: f32,
     interp_veh_pos: [f32; 3],
     interp_veh_heading_deg: f32,
+    weapon_hash: u32,
+    applied_weapon_hash: u32,
     spawned_ped_ptr: u64,
     spawned_veh_ptr: u64,
+    spawned_veh_model: u64,
     last_rx: Instant,
 }
 
@@ -877,9 +884,18 @@ fn bind_dual_stack_udp(port: u16) -> Result<(UdpSocket, u16, bool), String> {
 
 /// Starts hosting a non-blocking IPv6 + paired LAN IPv4 UDP P2P Co-Op lobby with LAN beacon.
 pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
-    let _ = leave_lobby();
     let p = if port == 0 { DEFAULT_COOP_PORT } else { port };
-    let (sock, actual_port, is_v6) = bind_dual_stack_udp(p)?;
+    host_lobby_inner(p, player_name).map(|(display, _)| display)
+}
+
+#[cfg(test)]
+fn host_lobby_ephemeral(player_name: &str) -> Result<(String, u16), String> {
+    host_lobby_inner(0, player_name)
+}
+
+fn host_lobby_inner(bind_port: u16, player_name: &str) -> Result<(String, u16), String> {
+    let _ = leave_lobby();
+    let (sock, actual_port, is_v6) = bind_dual_stack_udp(bind_port)?;
     // On Windows, `UdpSocket::bind([::]:port)` sets `IPV6_V6ONLY=1` by default, so bind a paired
     // IPv4 socket on the same port so same-Wi-Fi `192.168.x.x` LAN joins always succeed too!
     let ipv4_socket = if is_v6 {
@@ -968,7 +984,7 @@ pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
     COOP_RX_PACKETS.store(0, Ordering::Relaxed);
     COOP_MODE.store(COOP_MODE_HOST, Ordering::Release);
     COOP_ACTIVE.store(true, Ordering::Release);
-    Ok(bind_display)
+    Ok((bind_display, actual_port))
 }
 
 /// Joins a remote IPv6 `[addr]:port` or IPv4 `addr:port` UDP Co-Op host (auto-appends port & wraps bare IPv6!).
@@ -1205,9 +1221,12 @@ pub fn stop_loopback_test_peer() {
 /// Returns `(peer_name, [x, y, z])` for the first active synced peer (for `Teleport to Peer`).
 pub fn first_peer_pos() -> Option<(String, [f32; 3])> {
     let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-    rt.peers
-        .first()
-        .map(|p| (p.name.clone(), p.interp_pos))
+    rt.peers.first().map(|p| {
+        (
+            p.name.clone(),
+            if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos },
+        )
+    })
 }
 
 /// Binds a spawned live `CPed*` / `CVehicle*` pointer back onto a tracked remote peer.
@@ -1217,7 +1236,56 @@ pub fn set_peer_entity_ptrs(peer_id: u32, ped_ptr: u64, veh_ptr: u64) {
     {
         peer.spawned_ped_ptr = ped_ptr;
         peer.spawned_veh_ptr = veh_ptr;
+        if veh_ptr == 0 {
+            peer.spawned_veh_model = 0;
+        }
+        if ped_ptr == 0 {
+            peer.applied_weapon_hash = 0;
+        }
     }
+}
+
+/// Binds spawned `CPed*` / `CVehicle*` plus synced vehicle model & equipped weapon hash onto a remote peer.
+pub fn set_peer_synced_state(
+    peer_id: u32,
+    ped_ptr: u64,
+    veh_ptr: u64,
+    veh_model: u64,
+    applied_weapon_hash: u32,
+) {
+    if let Ok(mut rt) = COOP_RUNTIME.try_lock()
+        && let Some(peer) = rt.peers.iter_mut().find(|p| p.peer_id == peer_id)
+    {
+        peer.spawned_ped_ptr = ped_ptr;
+        peer.spawned_veh_ptr = veh_ptr;
+        peer.spawned_veh_model = if veh_ptr > 0x10000 { veh_model } else { 0 };
+        peer.applied_weapon_hash = if ped_ptr > 0x10000 { applied_weapon_hash } else { 0 };
+    }
+}
+
+/// Smooth shortest-arc heading interpolation in degrees (`[0, 360)`), eliminating `359° <-> 1°` wrap snaps.
+pub fn lerp_angle_deg(cur_deg: f32, target_deg: f32, dt_secs: f32) -> f32 {
+    if !target_deg.is_finite() {
+        return if cur_deg.is_finite() {
+            cur_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
+    }
+    let tgt = target_deg.rem_euclid(360.0);
+    if !cur_deg.is_finite() {
+        return tgt;
+    }
+    let cur = cur_deg.rem_euclid(360.0);
+    let mut diff = (tgt - cur).rem_euclid(360.0);
+    if diff > 180.0 {
+        diff -= 360.0;
+    }
+    if diff.abs() < 0.15 {
+        return tgt;
+    }
+    let alpha = (dt_secs.clamp(0.001, 0.1) * 16.0).clamp(0.12, 0.90);
+    (cur + diff * alpha).rem_euclid(360.0)
 }
 
 /// Smooth dead-reckoning interpolation step combining `last_pos + vel * dt` with exponential smoothing.
@@ -1229,10 +1297,12 @@ pub fn interpolate_peer_pose(
     dt_secs: f32,
 ) -> [f32; 3] {
     let pred_t = age_secs.clamp(0.0, 0.25);
+    let speed_sq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+    let eff_vel = if speed_sq > 0.0025 { vel } else { [0.0; 3] };
     let target = [
-        last_pos[0] + vel[0] * pred_t,
-        last_pos[1] + vel[1] * pred_t,
-        last_pos[2] + vel[2] * pred_t,
+        last_pos[0] + eff_vel[0] * pred_t,
+        last_pos[1] + eff_vel[1] * pred_t,
+        last_pos[2] + eff_vel[2] * pred_t,
     ];
     let dist_sq = (target[0] - prev_interp[0]).powi(2)
         + (target[1] - prev_interp[1]).powi(2)
@@ -1470,6 +1540,18 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         }
         let in_veh = (pkt.flags & FLAG_IN_VEHICLE) != 0;
         if let Some(peer) = rt.peers.iter_mut().find(|p| p.peer_id == pkt.peer_id) {
+            let was_in_veh = peer.in_vehicle;
+            // Zero-leak vehicle cleanup: when remote peer exits their vehicle or switches vehicle
+            // model, immediately emit despawn for the stale remote vehicle!
+            let veh_model_changed = in_veh
+                && pkt.veh_model != 0
+                && peer.spawned_veh_model != 0
+                && pkt.veh_model != peer.spawned_veh_model;
+            if ((!in_veh && was_in_veh) || veh_model_changed) && peer.spawned_veh_ptr > 0x10000 {
+                actions.despawn_entities.push(peer.spawned_veh_ptr);
+                peer.spawned_veh_ptr = 0;
+                peer.spawned_veh_model = 0;
+            }
             peer.addr = src;
             peer.name = pkt.name;
             peer.ped_model = pkt.ped_model;
@@ -1480,6 +1562,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             peer.veh_model = pkt.veh_model;
             peer.last_veh_pos = pkt.veh_pos;
             peer.last_veh_heading_deg = pkt.veh_heading_deg;
+            if in_veh && (!was_in_veh || veh_model_changed) {
+                peer.interp_veh_pos = pkt.veh_pos;
+                peer.interp_veh_heading_deg = pkt.veh_heading_deg;
+            }
+            peer.weapon_hash = pkt.weapon_hash;
             peer.last_rx = now;
         } else if rt.peers.len() < MAX_COOP_PEERS {
             rt.peers.push(RemotePeer {
@@ -1498,8 +1585,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 last_veh_heading_deg: pkt.veh_heading_deg,
                 interp_veh_pos: pkt.veh_pos,
                 interp_veh_heading_deg: pkt.veh_heading_deg,
+                weapon_hash: pkt.weapon_hash,
+                applied_weapon_hash: 0,
                 spawned_ped_ptr: 0,
                 spawned_veh_ptr: 0,
+                spawned_veh_model: 0,
                 last_rx: now,
             });
         }
@@ -1617,7 +1707,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         let age = now.duration_since(peer.last_rx).as_secs_f32();
         peer.interp_pos =
             interpolate_peer_pose(peer.interp_pos, peer.last_pos, peer.last_vel, age, dt);
-        peer.interp_heading_deg = peer.last_heading_deg;
+        peer.interp_heading_deg = lerp_angle_deg(peer.interp_heading_deg, peer.last_heading_deg, dt);
         if peer.in_vehicle {
             peer.interp_veh_pos = interpolate_peer_pose(
                 peer.interp_veh_pos,
@@ -1626,7 +1716,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 age,
                 dt,
             );
-            peer.interp_veh_heading_deg = peer.last_veh_heading_deg;
+            peer.interp_veh_heading_deg =
+                lerp_angle_deg(peer.interp_veh_heading_deg, peer.last_veh_heading_deg, dt);
         }
         let hp = if peer.in_vehicle {
             peer.interp_veh_pos
@@ -1649,12 +1740,16 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             ped_model: peer.ped_model,
             interp_pos: peer.interp_pos,
             interp_heading_deg: peer.interp_heading_deg,
+            vel: peer.last_vel,
             in_vehicle: peer.in_vehicle,
             veh_model: peer.veh_model,
             interp_veh_pos: peer.interp_veh_pos,
             interp_veh_heading_deg: peer.interp_veh_heading_deg,
+            weapon_hash: peer.weapon_hash,
+            applied_weapon_hash: peer.applied_weapon_hash,
             spawned_ped_ptr: peer.spawned_ped_ptr,
             spawned_veh_ptr: peer.spawned_veh_ptr,
+            spawned_veh_model: peer.spawned_veh_model,
         });
     }
     if rt.peers.is_empty() {
@@ -1676,6 +1771,7 @@ mod tests {
 
     #[test]
     fn coop_packet_roundtrip_world_to_screen_and_ipv6_loopback_exchange() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = leave_lobby();
         assert!(!is_active());
 
@@ -1733,11 +1829,11 @@ mod tests {
             .is_none()
         );
 
-        // 3. Real IPv6 [::1] loopback UDP packet exchange (Host + Loopback Test Peer).
-        // Bind ephemeral host port via direct socket or default test port.
-        let bind_str = host_lobby(17788, "HostP1").expect("host lobby");
+        // 3. Real IPv6 [::1] loopback UDP packet exchange (Host + Loopback Test Peer) on ephemeral port 0!
+        let (bind_str, bound_port) = host_lobby_ephemeral("HostP1").expect("host lobby");
         assert!(is_active());
-        assert!(bind_str.contains(":17788"));
+        assert!(bound_port > 0);
+        assert!(bind_str.contains(&format!(":{bound_port}")));
         if start_loopback_test_peer([100.0, 200.0, 10.0], 0x1111_2222).is_ok() {
             let local = LocalCoopFrame {
                 pos: [100.0, 200.0, 10.0],
@@ -1772,6 +1868,7 @@ mod tests {
 
     #[test]
     fn v312_coop_fps_gate_lan_beacon_and_smart_join_parser() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = leave_lobby();
         stop_lan_discovery();
         assert_eq!(MAX_UDP_DRAIN_PER_TICK, 8);
@@ -1800,14 +1897,17 @@ mod tests {
         assert!(decode_lan_beacon(&bad, IpAddr::V4(Ipv4Addr::LOCALHOST)).is_none());
 
         // 3. Zero-peer solo host MUST report `should_draw_nametags() == false` (0.00 ms overlay!).
-        let _ = host_lobby(17789, "SoloHost").expect("host solo");
+        let _ = host_lobby_ephemeral("SoloHost").expect("host solo");
         assert!(is_active());
         assert_eq!(status().peer_count, 0);
         assert!(!should_draw_nametags(), "0-peer host must NOT force 30 Hz 4K nametag uploads!");
         assert!(!nametags_need_redraw());
 
         // 4. Write invite file round-trip.
-        let dir = std::env::temp_dir().join("menyoo_v312_coop_invite_test");
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v312_coop_invite_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let inv = write_invite_file(&dir, "192.168.1.55:27015", "[2001:db8::1]:27015")
             .expect("write invite");
@@ -1822,12 +1922,12 @@ mod tests {
 
     #[test]
     fn v313_coop_full_p2p_stress_fuzz_rtt_and_socket_teardown_test() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = leave_lobby();
         stop_lan_discovery();
 
-        // 1. Dual-stack Host on port 17792 accepts BOTH real IPv4 (`127.0.0.1`) AND IPv6 (`[::1]`) clients!
-        let port = 17792u16;
-        let _ = host_lobby(port, "StressHost").expect("bind stress host");
+        // 1. Dual-stack Host on OS-assigned ephemeral port accepts BOTH real IPv4 (`127.0.0.1`) AND IPv6 (`[::1]`) clients!
+        let (_, port) = host_lobby_ephemeral("StressHost").expect("bind stress host");
         let local = LocalCoopFrame {
             pos: [50.0, 60.0, 10.0],
             heading_deg: 90.0,
@@ -1977,5 +2077,108 @@ mod tests {
         shutdown();
         assert!(!is_active());
         assert_eq!(status().peer_count, 0);
+    }
+
+    #[test]
+    fn v314_coop_v2_smooth_heading_and_zero_leak_vehicle_exit_swap() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        stop_lan_discovery();
+
+        // 1. Shortest-arc `lerp_angle_deg` smoothly crosses 355° -> 5° and 5° -> 355° (never spins 350°!).
+        let fwd = lerp_angle_deg(355.0, 5.0, 0.05);
+        assert!(fwd > 355.0 || fwd < 5.0, "expected shortest arc across 0°, got {fwd}");
+        let back = lerp_angle_deg(5.0, 355.0, 0.05);
+        assert!(back < 5.0 || back > 355.0, "expected shortest arc across 360°, got {back}");
+        assert!((lerp_angle_deg(f32::NAN, 90.0, 0.05) - 90.0).abs() < 1e-4);
+        assert!((lerp_angle_deg(45.0, f32::NAN, 0.05) - 45.0).abs() < 1e-4);
+
+        // 2. Idle tiny-velocity jitter (< 0.05 m/s) is suppressed cleanly in `interpolate_peer_pose`.
+        let steady = interpolate_peer_pose([10.0, 20.0, 5.0], [10.0, 20.0, 5.0], [0.01, -0.01, 0.0], 0.2, 0.05);
+        assert_eq!(steady, [10.0, 20.0, 5.0]);
+
+        // 3. Vehicle enter -> vehicle model swap -> vehicle exit emits zero-leak despawn_entities & syncs weapon_hash!
+        let (_, port) = host_lobby_ephemeral("CoopV2Host").expect("host coop v2");
+        let local = LocalCoopFrame {
+            pos: [100.0, 100.0, 10.0],
+            ..LocalCoopFrame::default()
+        };
+        let cli = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind v4 client");
+        let dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+
+        // Peer arrives driving Vehicle A holding Weapon X
+        let p_in_a = CoopPacket {
+            kind: PKT_STATE,
+            flags: FLAG_IN_VEHICLE,
+            peer_id: 0x2026_0001,
+            name: "DriverP2".into(),
+            ped_model: 0xAAAA_0001,
+            pos: [105.0, 105.0, 10.0],
+            veh_model: 0xCAFE_000A,
+            veh_pos: [110.0, 115.0, 10.0],
+            veh_heading_deg: 45.0,
+            weapon_hash: 0xDEAD_1111,
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        let _ = cli.send_to(&p_in_a.encode(), dst);
+        std::thread::sleep(Duration::from_millis(15));
+        let act1 = tick_network_and_peers(&local);
+        assert_eq!(act1.peers.len(), 1);
+        assert!(act1.peers[0].in_vehicle);
+        assert_eq!(act1.peers[0].veh_model, 0xCAFE_000A);
+        assert_eq!(act1.peers[0].weapon_hash, 0xDEAD_1111);
+        // `first_peer_pos` tracks live vehicle coordinates while peer is driving!
+        let (_, fp) = first_peer_pos().expect("first peer pos");
+        assert!((fp[0] - 110.0).abs() < 0.5 && (fp[1] - 115.0).abs() < 0.5);
+
+        // Bind live ped + Vehicle A pointer
+        set_peer_synced_state(
+            0x2026_0001,
+            0x0000_0002_1000_0000,
+            0x0000_0002_2000_000A,
+            0xCAFE_000A,
+            0xDEAD_1111,
+        );
+
+        // Peer swaps directly to Vehicle B -> MUST emit Vehicle A in `despawn_entities`!
+        let p_in_b = CoopPacket {
+            veh_model: 0xCAFE_000B,
+            veh_pos: [120.0, 125.0, 10.0],
+            seq: 2,
+            ..p_in_a.clone()
+        };
+        let _ = cli.send_to(&p_in_b.encode(), dst);
+        std::thread::sleep(Duration::from_millis(15));
+        let act2 = tick_network_and_peers(&local);
+        assert!(act2.despawn_entities.contains(&0x0000_0002_2000_000A));
+        assert_eq!(act2.peers[0].spawned_veh_ptr, 0);
+
+        // Bind Vehicle B, then peer exits on foot -> MUST emit Vehicle B in `despawn_entities`!
+        set_peer_synced_state(
+            0x2026_0001,
+            0x0000_0002_1000_0000,
+            0x0000_0002_2000_000B,
+            0xCAFE_000B,
+            0xDEAD_1111,
+        );
+        let p_foot = CoopPacket {
+            flags: 0,
+            veh_model: 0,
+            weapon_hash: 0xDEAD_2222,
+            seq: 3,
+            ..p_in_b
+        };
+        let _ = cli.send_to(&p_foot.encode(), dst);
+        std::thread::sleep(Duration::from_millis(15));
+        let act3 = tick_network_and_peers(&local);
+        assert!(act3.despawn_entities.contains(&0x0000_0002_2000_000B));
+        assert!(!act3.peers[0].in_vehicle);
+        assert_eq!(act3.peers[0].spawned_veh_ptr, 0);
+        assert_eq!(act3.peers[0].weapon_hash, 0xDEAD_2222);
+
+        let _ = leave_lobby();
+        stop_lan_discovery();
     }
 }

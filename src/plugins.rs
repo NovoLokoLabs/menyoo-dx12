@@ -8,7 +8,7 @@
 //!   bad plugin pointer can never crash the host process.
 
 use std::collections::VecDeque;
-use std::ffi::{CStr, OsStr, c_char, c_void};
+use std::ffi::{OsStr, c_char, c_void};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::size_of;
@@ -27,6 +27,12 @@ use super::trainer::{self, RvaTable};
 
 /// Stable C-ABI version shared with `menyoo-plugin-sdk` v2 (100% backwards-compatible with v1 DLLs).
 pub const MENYOO_PLUGIN_API_VERSION: u32 = 2;
+
+const MAX_LOADED_PLUGINS: usize = 32;
+const MAX_PLUGIN_SUBMENUS: usize = 128;
+const MAX_PLUGIN_ITEMS: usize = 2048;
+const MAX_PLUGIN_CSTR_LEN: usize = 512;
+const MAX_PLUGIN_LOG_BYTES: u64 = 512 * 1024;
 
 /// Custom 2D overlay draw primitive emitted by SDK v2 plugins and consumed once per frame by `render.rs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,6 +439,16 @@ pub fn reload_plugins() -> (usize, usize) {
     let mut loaded = 0usize;
     let mut errors = 0usize;
     for dll in dlls {
+        if loaded >= MAX_LOADED_PLUGINS {
+            let msg = format!(
+                "Skipped {} — reached max {} loaded native plugins",
+                dll.display(),
+                MAX_LOADED_PLUGINS
+            );
+            write_plugin_log("WARN", &msg);
+            errors += 1;
+            break;
+        }
         match load_single_plugin_locked(&dll) {
             Ok(label) => {
                 loaded += 1;
@@ -843,11 +859,46 @@ pub fn invoke_item(item_id: u32, step_dir: i32) -> bool {
 // ---------------------------------------------------------------------------
 
 fn read_cstr_opt(ptr: *const c_char) -> Option<String> {
-    if ptr.is_null() {
+    let addr = ptr as usize;
+    if addr < 0x10000 {
         return None;
     }
-    // SAFETY: Plugin provides NUL-terminated UTF-8 string pointers.
-    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().trim().to_owned();
+    // Validate pages before reading so a bogus/unterminated plugin pointer can never SEGV.
+    let mut raw = Vec::<u8>::with_capacity(64);
+    let mut off = 0usize;
+    let mut chunk = [0u8; 64];
+    while off < MAX_PLUGIN_CSTR_LEN {
+        let Some(cur) = addr.checked_add(off) else {
+            break;
+        };
+        let to_read = chunk.len().min(MAX_PLUGIN_CSTR_LEN - off);
+        if trainer::safe_read_bytes(cur, &mut chunk[..to_read]) {
+            if let Some(nul) = chunk[..to_read].iter().position(|&b| b == 0) {
+                raw.extend_from_slice(&chunk[..nul]);
+                break;
+            }
+            raw.extend_from_slice(&chunk[..to_read]);
+            off += to_read;
+        } else {
+            // Near a page boundary, probe byte-by-byte until NUL or unmapped page.
+            let mut b = [0u8; 1];
+            while off < MAX_PLUGIN_CSTR_LEN {
+                let Some(byte_addr) = addr.checked_add(off) else {
+                    break;
+                };
+                if !trainer::safe_read_bytes(byte_addr, &mut b) || b[0] == 0 {
+                    break;
+                }
+                raw.push(b[0]);
+                off += 1;
+            }
+            break;
+        }
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&raw).trim().to_owned();
     (!s.is_empty()).then_some(s)
 }
 
@@ -860,7 +911,20 @@ fn write_plugin_log(level: &str, msg: &str) {
         return;
     };
     let log_path = dir.join("plugins.log");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+    let truncate = std::fs::metadata(&log_path)
+        .map(|m| m.len() >= MAX_PLUGIN_LOG_BYTES)
+        .unwrap_or(false);
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(log_path) {
+        if truncate {
+            let _ = writeln!(f, "[INFO] Rotated plugins.log (> {} KiB)", MAX_PLUGIN_LOG_BYTES / 1024);
+        }
         let _ = writeln!(f, "[{level}] {msg}");
     }
 }
@@ -908,21 +972,32 @@ extern "C" fn host_lookup_rva(key: *const c_char) -> u64 {
 }
 
 extern "C" fn host_safe_read(addr: u64, dst: *mut u8, len: usize) -> bool {
-    if addr < 0x10000 || dst.is_null() || len == 0 || len > 16 * 1024 * 1024 {
+    let dst_addr = dst as usize;
+    if addr < 0x10000
+        || dst_addr < 0x10000
+        || len == 0
+        || len > 16 * 1024 * 1024
+        || !trainer::is_writable_range(dst_addr, len)
+    {
         return false;
     }
-    // SAFETY: Caller promises `dst` is writable for `len` bytes.
+    // SAFETY: `dst_addr..dst_addr+len` was verified writable via Win32 `VirtualQuery`.
     let buf = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     trainer::safe_read_bytes(addr as usize, buf)
 }
 
 extern "C" fn host_safe_write(addr: u64, src: *const u8, len: usize) -> bool {
-    if addr < 0x10000 || src.is_null() || len == 0 || len > 16 * 1024 * 1024 {
+    let src_addr = src as usize;
+    if addr < 0x10000 || src_addr < 0x10000 || len == 0 || len > 16 * 1024 * 1024 {
         return false;
     }
-    // SAFETY: Caller promises `src` is readable for `len` bytes.
-    let buf = unsafe { std::slice::from_raw_parts(src, len) };
-    trainer::safe_write_bytes(addr as usize, buf)
+    // Validate and copy `src` through `safe_read_bytes` first so a bogus/unmapped plugin source
+    // buffer can never SEGV (and overlapping src/dst regions are copied safely).
+    let mut tmp = vec![0u8; len];
+    if !trainer::safe_read_bytes(src_addr, &mut tmp) {
+        return false;
+    }
+    trainer::safe_write_bytes(addr as usize, &tmp)
 }
 
 extern "C" fn host_local_ped() -> u64 {
@@ -960,7 +1035,8 @@ extern "C" fn host_current_vehicle() -> u64 {
 }
 
 extern "C" fn host_get_player_pos(out_xyz: *mut f32) -> bool {
-    if out_xyz.is_null() {
+    let out_addr = out_xyz as usize;
+    if out_addr < 0x10000 || !trainer::is_writable_range(out_addr, size_of::<[f32; 3]>()) {
         return false;
     }
     let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
@@ -1028,6 +1104,9 @@ extern "C" fn host_register_submenu(title: *const c_char, description: *const c_
     let title = read_cstr_opt(title).unwrap_or_else(|| "Plugin Menu".to_owned());
     let description = read_cstr_opt(description).unwrap_or_default();
     let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.submenus.len() >= MAX_PLUGIN_SUBMENUS {
+        return 0;
+    }
     let id = reg.next_submenu_id;
     reg.next_submenu_id = reg.next_submenu_id.wrapping_add(1).max(1);
     let token = reg.active_init_token;
@@ -1058,6 +1137,9 @@ extern "C" fn host_register_child_submenu(
     let title = read_cstr_opt(title).unwrap_or_else(|| "Submenu".to_owned());
     let description = read_cstr_opt(description).unwrap_or_default();
     let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.submenus.len() >= MAX_PLUGIN_SUBMENUS {
+        return 0;
+    }
     let Some(parent) = reg.submenus.iter().find(|s| s.id == parent_submenu_id) else {
         return 0;
     };
@@ -1190,7 +1272,7 @@ extern "C" fn host_add_action(
     user_data: usize,
 ) -> u32 {
     let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    if !reg.submenus.iter().any(|s| s.id == submenu_id) {
+    if reg.items.len() >= MAX_PLUGIN_ITEMS || !reg.submenus.iter().any(|s| s.id == submenu_id) {
         return 0;
     }
     let id = reg.next_item_id;
@@ -1214,7 +1296,7 @@ extern "C" fn host_add_toggle(
     user_data: usize,
 ) -> u32 {
     let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    if !reg.submenus.iter().any(|s| s.id == submenu_id) {
+    if reg.items.len() >= MAX_PLUGIN_ITEMS || !reg.submenus.iter().any(|s| s.id == submenu_id) {
         return 0;
     }
     let id = reg.next_item_id;
@@ -1245,10 +1327,14 @@ extern "C" fn host_add_slider(
     user_data: usize,
 ) -> u32 {
     let mut reg = PLUGIN_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    if !reg.submenus.iter().any(|s| s.id == submenu_id) {
+    if reg.items.len() >= MAX_PLUGIN_ITEMS || !reg.submenus.iter().any(|s| s.id == submenu_id) {
         return 0;
     }
-    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    let (lo, hi) = if min.is_finite() && max.is_finite() {
+        if min <= max { (min, max) } else { (max, min) }
+    } else {
+        (0.0f32, 1.0f32)
+    };
     let val = if initial.is_finite() {
         initial.clamp(lo, hi)
     } else {
@@ -1305,6 +1391,9 @@ mod tests {
 
     #[test]
     fn plugin_registry_dispatch_safe_mem_and_unload_roundtrip() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unload_all_plugins();
         assert!(!has_loaded_plugins());
         assert_eq!(loaded_count(), 0);
@@ -1405,5 +1494,53 @@ mod tests {
         unload_all_plugins();
         assert!(registered_submenus().is_empty());
         assert!(submenu_items(sub_id).is_empty());
+    }
+
+    #[test]
+    fn v314_plugin_malformed_pointers_nan_slider_and_registry_caps() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unload_all_plugins();
+
+        // 1. Bogus low non-null pointers must NEVER SEGV in CStr or safe_read/safe_write/get_player_pos.
+        assert_eq!(read_cstr_opt(0x42usize as *const c_char), None);
+        assert!(!host_safe_read(0x10000, 0x42usize as *mut u8, 8));
+        assert!(!host_safe_write(0x10000, 0x42usize as *const u8, 8));
+        assert!(!host_get_player_pos(0x42usize as *mut f32));
+
+        // 2. Unterminated stack buffer longer than MAX_PLUGIN_CSTR_LEN is cleanly bounded!
+        let long_buf = [b'A' as c_char; MAX_PLUGIN_CSTR_LEN + 32];
+        let read_back = read_cstr_opt(long_buf.as_ptr()).expect("bounded read");
+        assert_eq!(read_back.len(), MAX_PLUGIN_CSTR_LEN);
+
+        // 3. NaN/Inf slider bounds must NOT panic inside extern "C" host_add_slider!
+        let sub_t = CString::new("Edge Cases").unwrap();
+        let sub_id = host_register_submenu(sub_t.as_ptr(), std::ptr::null());
+        assert_ne!(sub_id, 0);
+        let lbl = CString::new("NaN Safe").unwrap();
+        let sld_id = host_add_slider(
+            sub_id,
+            lbl.as_ptr(),
+            std::ptr::null(),
+            f32::NAN,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            test_slider_cb,
+            0,
+        );
+        assert_ne!(sld_id, 0);
+        let items = submenu_items(sub_id);
+        assert_eq!(items.len(), 1);
+        match items[0].kind {
+            PluginItemKindSnapshot::Slider { value, min, max, step } => {
+                assert!(value.is_finite() && min.is_finite() && max.is_finite() && step > 0.0);
+                assert!((min - 0.0).abs() < 1e-6 && (max - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected slider, got {other:?}"),
+        }
+
+        unload_all_plugins();
     }
 }

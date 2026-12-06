@@ -59,6 +59,8 @@ fn state_lock() -> &'static RwLock<I18nState> {
 
 /// Scans `<stuff_dir>/languages/*.json` and activates `active_code` (falling back to `"en"`).
 pub fn init_languages(stuff_dir: &Path, active_code: &str) {
+    #[cfg(test)]
+    let _parallel_test_guard = acquire_i18n_lock_if_not_held();
     let packs = scan_language_dir(&stuff_dir.join("languages"));
     let requested = active_code.trim();
     {
@@ -99,6 +101,8 @@ pub fn reload_languages(stuff_dir: &Path) -> usize {
 /// Switches the active UI language (`"en"` = built-in English, `0.00 ms` atomic bypass).
 /// Returns `true` if the language was found and activated, `false` otherwise.
 pub fn set_language(code: &str) -> bool {
+    #[cfg(test)]
+    let _parallel_test_guard = acquire_i18n_lock_if_not_held();
     let trimmed = code.trim();
     let mut st = state_lock().write().unwrap_or_else(|e| e.into_inner());
     if trimmed.is_empty()
@@ -241,12 +245,18 @@ fn tr_slow(key: &str) -> Cow<'_, str> {
     Cow::Borrowed(key)
 }
 
+const MAX_LANGUAGE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LANGUAGE_PACKS: usize = 64;
+
 fn scan_language_dir(dir: &Path) -> Vec<LanguagePack> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut packs: Vec<LanguagePack> = Vec::new();
     for entry in entries.flatten() {
+        if packs.len() >= MAX_LANGUAGE_PACKS {
+            break;
+        }
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -256,6 +266,13 @@ fn scan_language_dir(dir: &Path) -> Vec<LanguagePack> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("json"));
         if !is_json {
+            continue;
+        }
+        if entry
+            .metadata()
+            .map(|m| m.len() > MAX_LANGUAGE_FILE_BYTES)
+            .unwrap_or(false)
+        {
             continue;
         }
         let stem = path
@@ -596,11 +613,46 @@ fn parse_language_pack(src: &str, fallback_code: &str) -> Option<LanguagePack> {
 }
 
 #[cfg(test)]
+static I18N_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static HOLDS_I18N_TEST_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct I18nTestGuard(Option<std::sync::MutexGuard<'static, ()>>);
+
+#[cfg(test)]
+impl Drop for I18nTestGuard {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            HOLDS_I18N_TEST_LOCK.with(|c| c.set(false));
+        }
+    }
+}
+
+#[cfg(test)]
+fn acquire_i18n_lock_if_not_held() -> I18nTestGuard {
+    if HOLDS_I18N_TEST_LOCK.with(|c| c.get()) {
+        I18nTestGuard(None)
+    } else {
+        let g = I18N_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        HOLDS_I18N_TEST_LOCK.with(|c| c.set(true));
+        I18nTestGuard(Some(g))
+    }
+}
+
+/// Serializes cross-module unit tests that mutate global `i18n` state (including indirect
+/// `MenyooState::new()` calls on other test threads) so parallel `cargo test` never races.
+#[cfg(test)]
+pub(crate) fn test_lock() -> I18nTestGuard {
+    acquire_i18n_lock_if_not_held()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static TEST_GUARD: Mutex<()> = Mutex::new(());
 
     fn make_temp_stuff(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -614,7 +666,7 @@ mod tests {
 
     #[test]
     fn english_bypass_and_multilang_packs_roundtrip() {
-        let _lock = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = test_lock();
         let root = make_temp_stuff("roundtrip");
         let lang_dir = root.join("languages");
 

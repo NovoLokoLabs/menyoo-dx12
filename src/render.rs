@@ -240,6 +240,12 @@ struct TextRasterizer {
     glyph_cache_hits: u64,
     #[cfg(test)]
     glyph_cache_misses: u64,
+    #[cfg(test)]
+    measure_cache_hits: u64,
+    #[cfg(test)]
+    measure_cache_misses: u64,
+    #[cfg(test)]
+    gdi_live_handles: std::sync::Arc<std::sync::atomic::AtomicIsize>,
 }
 
 // SAFETY: accessed only under the renderer's single mutex.
@@ -252,6 +258,9 @@ impl Drop for TextRasterizer {
             for (_, f) in self.fonts.drain() {
                 if !f.is_invalid() {
                     let _ = DeleteObject(f.into());
+                    #[cfg(test)]
+                    self.gdi_live_handles
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             if !self.hdc.is_invalid() {
@@ -260,10 +269,19 @@ impl Drop for TextRasterizer {
                 }
                 if !self.hbmp.is_invalid() {
                     let _ = DeleteObject(self.hbmp.into());
+                    #[cfg(test)]
+                    self.gdi_live_handles
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let _ = DeleteDC(self.hdc);
+                #[cfg(test)]
+                self.gdi_live_handles
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             } else if !self.hbmp.is_invalid() {
                 let _ = DeleteObject(self.hbmp.into());
+                #[cfg(test)]
+                self.gdi_live_handles
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -298,6 +316,8 @@ impl TextRasterizer {
             };
             (hdc, hbmp, old_bmp)
         };
+        #[cfg(test)]
+        let initial_handles = isize::from(!hdc.is_invalid()) + isize::from(!hbmp.is_invalid());
         Self {
             hdc,
             hbmp,
@@ -313,6 +333,14 @@ impl TextRasterizer {
             glyph_cache_hits: 0,
             #[cfg(test)]
             glyph_cache_misses: 0,
+            #[cfg(test)]
+            measure_cache_hits: 0,
+            #[cfg(test)]
+            measure_cache_misses: 0,
+            #[cfg(test)]
+            gdi_live_handles: std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(
+                initial_handles,
+            )),
         }
     }
 
@@ -369,6 +397,9 @@ impl TextRasterizer {
                     unsafe {
                         let _ = DeleteObject(old_f.into());
                     }
+                    #[cfg(test)]
+                    self.gdi_live_handles
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -377,6 +408,11 @@ impl TextRasterizer {
         for (i, choice) in chain.iter().enumerate() {
             let px = ((px_h as f32) * choice.scale).round().max(1.0) as i32;
             let hfont = create_gdi_font(choice.face, px, choice.weight, choice.italic);
+            #[cfg(test)]
+            if !hfont.is_invalid() {
+                self.gdi_live_handles
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if i + 1 == chain.len() || self.face_matches(hfont, choice.face) {
                 chosen = hfont;
                 break;
@@ -386,6 +422,9 @@ impl TextRasterizer {
                 unsafe {
                     let _ = DeleteObject(hfont.into());
                 }
+                #[cfg(test)]
+                self.gdi_live_handles
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if !chosen.is_invalid() {
@@ -415,6 +454,27 @@ impl TextRasterizer {
     }
 
     fn measure(&mut self, text: &str, style: MenuFont, px_h: i32, bold: bool) -> (i32, i32) {
+        self.measure_inner(text, style, px_h, bold, true)
+    }
+
+    fn measure_volatile(
+        &mut self,
+        text: &str,
+        style: MenuFont,
+        px_h: i32,
+        bold: bool,
+    ) -> (i32, i32) {
+        self.measure_inner(text, style, px_h, bold, false)
+    }
+
+    fn measure_inner(
+        &mut self,
+        text: &str,
+        style: MenuFont,
+        px_h: i32,
+        bold: bool,
+        cache_result: bool,
+    ) -> (i32, i32) {
         if self.hdc.is_invalid() || text.is_empty() {
             return (0, px_h);
         }
@@ -429,25 +489,64 @@ impl TextRasterizer {
             && hit.text == text
         {
             hit.last_use = seq;
+            #[cfg(test)]
+            {
+                self.measure_cache_hits += 1;
+            }
             return (hit.w, hit.h);
         }
 
+        #[cfg(test)]
+        {
+            self.measure_cache_misses += 1;
+        }
         let f = self.font(style, px_h, bold);
-        let wide: Vec<u16> = if matches!(style, MenuFont::Caps) {
-            text.to_uppercase().encode_utf16().collect()
+        let mut stack_buf = [0u16; 128];
+        let heap_buf: Vec<u16>;
+        let wide: &[u16] = if matches!(style, MenuFont::Caps) {
+            if text.is_ascii() && text.len() <= stack_buf.len() {
+                for (i, b) in text.bytes().enumerate() {
+                    stack_buf[i] = u16::from(b.to_ascii_uppercase());
+                }
+                &stack_buf[..text.len()]
+            } else {
+                heap_buf = text.to_uppercase().encode_utf16().collect();
+                &heap_buf
+            }
+        } else if text.is_ascii() && text.len() <= stack_buf.len() {
+            for (i, b) in text.bytes().enumerate() {
+                stack_buf[i] = u16::from(b);
+            }
+            &stack_buf[..text.len()]
         } else {
-            text.encode_utf16().collect()
+            let mut n = 0usize;
+            let mut overflow = false;
+            for ch in text.chars() {
+                let len = ch.len_utf16();
+                if n + len > stack_buf.len() {
+                    overflow = true;
+                    break;
+                }
+                ch.encode_utf16(&mut stack_buf[n..n + len]);
+                n += len;
+            }
+            if overflow {
+                heap_buf = text.encode_utf16().collect();
+                &heap_buf
+            } else {
+                &stack_buf[..n]
+            }
         };
         let mut sz = SIZE::default();
         // SAFETY: measuring text into stack `SIZE` using our private memory DC.
         unsafe {
             let old = SelectObject(self.hdc, f.into());
-            let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
+            let _ = GetTextExtentPoint32W(self.hdc, wide, &mut sz);
             SelectObject(self.hdc, old);
         }
         let w = sz.cx;
         let h = sz.cy.max(px_h);
-        if text.len() <= 160 {
+        if cache_result && text.len() <= 160 {
             self.evict_measure_cache_if_full();
             self.measure_cache.insert(
                 key,
@@ -544,6 +643,41 @@ impl TextRasterizer {
         color: Rgba,
         outline: Option<(Rgba, i32)>,
     ) -> i32 {
+        self.draw_inner(canvas, text, x, y, style, px_h, bold, color, outline, true)
+    }
+
+    /// Rasterizes rapidly changing 60 Hz HUD readouts (FPS, XYZ, live clock, speed) without
+    /// inserting into `glyph_cache` or `measure_cache` so stable menu rows are never evicted.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_volatile(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: i32,
+        y: i32,
+        style: MenuFont,
+        px_h: i32,
+        bold: bool,
+        color: Rgba,
+        outline: Option<(Rgba, i32)>,
+    ) -> i32 {
+        self.draw_inner(canvas, text, x, y, style, px_h, bold, color, outline, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inner(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: i32,
+        y: i32,
+        style: MenuFont,
+        px_h: i32,
+        bold: bool,
+        color: Rgba,
+        outline: Option<(Rgba, i32)>,
+        cache_glyph: bool,
+    ) -> i32 {
         if self.hdc.is_invalid() || self.bits.is_null() || text.is_empty() || color.a == 0 {
             return 0;
         }
@@ -554,7 +688,8 @@ impl TextRasterizer {
         self.use_seq = self.use_seq.wrapping_add(1);
         let seq = self.use_seq;
 
-        if let Some(hit) = self.glyph_cache.get_mut(&key)
+        if cache_glyph
+            && let Some(hit) = self.glyph_cache.get_mut(&key)
             && hit.style == style_id
             && hit.px_h == px_h
             && hit.bold == bold
@@ -572,23 +707,53 @@ impl TextRasterizer {
         }
 
         #[cfg(test)]
-        {
+        if cache_glyph {
             self.glyph_cache_misses += 1;
         }
         let pad = outline_rad + 2;
         let f = self.font(style, px_h, bold);
-        let display: String = if matches!(style, MenuFont::Caps) {
-            text.to_uppercase()
+        let mut stack_buf = [0u16; 128];
+        let mut heap_buf: Vec<u16>;
+        let wide: &mut [u16] = if matches!(style, MenuFont::Caps) {
+            if text.is_ascii() && text.len() <= stack_buf.len() {
+                for (i, b) in text.bytes().enumerate() {
+                    stack_buf[i] = u16::from(b.to_ascii_uppercase());
+                }
+                &mut stack_buf[..text.len()]
+            } else {
+                heap_buf = text.to_uppercase().encode_utf16().collect();
+                &mut heap_buf
+            }
+        } else if text.is_ascii() && text.len() <= stack_buf.len() {
+            for (i, b) in text.bytes().enumerate() {
+                stack_buf[i] = u16::from(b);
+            }
+            &mut stack_buf[..text.len()]
         } else {
-            text.to_owned()
+            let mut n = 0usize;
+            let mut overflow = false;
+            for ch in text.chars() {
+                let len = ch.len_utf16();
+                if n + len > stack_buf.len() {
+                    overflow = true;
+                    break;
+                }
+                ch.encode_utf16(&mut stack_buf[n..n + len]);
+                n += len;
+            }
+            if overflow {
+                heap_buf = text.encode_utf16().collect();
+                &mut heap_buf
+            } else {
+                &mut stack_buf[..n]
+            }
         };
-        let mut wide: Vec<u16> = display.encode_utf16().collect();
 
         let mut sz = SIZE::default();
         // SAFETY: private offscreen DC and DIB section sized `TEXT_SCRATCH_W x TEXT_SCRATCH_H`.
         let (bw, bh) = unsafe {
             let old = SelectObject(self.hdc, f.into());
-            let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
+            let _ = GetTextExtentPoint32W(self.hdc, wide, &mut sz);
             let bw = ((sz.cx + pad * 2 + 8) as usize).min(TEXT_SCRATCH_W);
             let bh = ((sz.cy + pad * 2 + 6) as usize).min(TEXT_SCRATCH_H);
             // Clear only the active bounding rows of our scratch DIB.
@@ -604,13 +769,33 @@ impl TextRasterizer {
             SetTextColor(self.hdc, COLORREF(0x00FF_FFFF));
             DrawTextW(
                 self.hdc,
-                &mut wide,
+                wide,
                 &mut rc,
                 DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP,
             );
             SelectObject(self.hdc, old);
             (bw, bh)
         };
+
+        // Cross-populate `measure_cache` so subsequent `measure()` calls need zero GDI syscalls.
+        if cache_glyph && text.len() <= 160 {
+            let mkey = fnv1a_text_key(style_id, px_h, bold, 0, text);
+            if !self.measure_cache.contains_key(&mkey) {
+                self.evict_measure_cache_if_full();
+                self.measure_cache.insert(
+                    mkey,
+                    CachedMeasure {
+                        text: text.to_owned(),
+                        style: style_id,
+                        px_h,
+                        bold,
+                        w: sz.cx,
+                        h: sz.cy.max(px_h),
+                        last_use: seq,
+                    },
+                );
+            }
+        }
 
         // Extract clean 0..255 anti-aliased luminance coverage mask.
         for row in 0..bh {
@@ -663,7 +848,7 @@ impl TextRasterizer {
         }
 
         // Pack tight `bw * bh` alpha buffers and cache for zero-GDI subsequent frames.
-        if text.len() <= 160 && bw * bh <= 65_536 {
+        if cache_glyph && text.len() <= 160 && bw * bh <= 65_536 {
             let mut packed_mask = vec![0u8; bw * bh];
             for row in 0..bh {
                 let src_off = row * TEXT_SCRATCH_W;
@@ -1048,6 +1233,81 @@ impl Canvas {
                     let a = (f32::from(color.a) * cov) as u8;
                     self.blend_px(px, py, color.r, color.g, color.b, a);
                 }
+            }
+        }
+    }
+
+    /// Single-pass anti-aliased circle ring stroke (replaces multi-segment `draw_line` rings).
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, color: Rgba) {
+        if color.a == 0 || radius <= 0.0 || thickness <= 0.0 {
+            return;
+        }
+        let half_t = thickness * 0.5;
+        let outer = radius + half_t + 1.5;
+        let inner = (radius - half_t - 1.5).max(0.0);
+        let inner_sq = inner * inner;
+        let outer_sq = outer * outer;
+        let x0 = (cx - outer).floor().max(0.0) as i32;
+        let y0 = (cy - outer).floor().max(0.0) as i32;
+        let x1 = (cx + outer).ceil().min(CANVAS_W as f32 - 1.0) as i32;
+        let y1 = (cy + outer).ceil().min(CANVAS_H as f32 - 1.0) as i32;
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        self.mark_dirty(x0, y0, x1 + 1, y1 + 1);
+        for py in y0..=y1 {
+            let dy = py as f32 + 0.5 - cy;
+            let dy_sq = dy * dy;
+            for px in x0..=x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let d_sq = dx * dx + dy_sq;
+                if d_sq < inner_sq || d_sq > outer_sq {
+                    continue;
+                }
+                let dist = (d_sq.sqrt() - radius).abs() - half_t;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let a = (f32::from(color.a) * cov) as u8;
+                    self.blend_px(px, py, color.r, color.g, color.b, a);
+                }
+            }
+        }
+    }
+
+    /// Single-pass horizontal linear gradient rectangle (1 `mark_dirty`, tight row loop).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_horizontal_gradient_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        span_w: i32,
+        c0: Rgba,
+        c1: Rgba,
+        alpha: u8,
+    ) {
+        if w <= 0 || h <= 0 || alpha == 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(CANVAS_W as i32);
+        let y1 = (y + h).min(CANVAS_H as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.mark_dirty(x0, y0, x1, y1);
+        let denom = span_w.max(1) as f32;
+        for px in x0..x1 {
+            let t = ((px - x) as f32 / denom).clamp(0.0, 1.0);
+            let r = (f32::from(c0.r) * (1.0 - t) + f32::from(c1.r) * t) as u8;
+            let g = (f32::from(c0.g) * (1.0 - t) + f32::from(c1.g) * t) as u8;
+            let b = (f32::from(c0.b) * (1.0 - t) + f32::from(c1.b) * t) as u8;
+            let col_idx = px as usize;
+            for py in y0..y1 {
+                let idx = py as usize * CANVAS_W + col_idx;
+                self.pixels[idx] = blend_premul(self.pixels[idx], r, g, b, alpha);
             }
         }
     }
@@ -2796,6 +3056,8 @@ pub struct MenyooRenderer {
     modern_card_cache: Option<CachedModernCard>,
     prev_dirty_rect: Option<[usize; 4]>,
     last_upload_rect: Option<[usize; 4]>,
+    #[cfg(test)]
+    suppress_external_hud_overlays: bool,
 }
 
 impl MenyooRenderer {
@@ -2810,6 +3072,8 @@ impl MenyooRenderer {
             modern_card_cache: None,
             prev_dirty_rect: None,
             last_upload_rect: None,
+            #[cfg(test)]
+            suppress_external_hud_overlays: false,
         }
     }
 
@@ -2872,10 +3136,13 @@ impl MenyooRenderer {
         }
 
         // 4. Main Menyoo Menu panel (exact MAFINS `Menu.cpp` geometry!).
+        // Build the submenu item list ONCE per frame and share it with `draw_instructional_buttons`
+        // (cuts open-menu `Vec<MenuItem>` + `String` heap allocations in half!).
         if state.is_open {
-            self.draw_menu_panel(state, phase);
+            let menu_items = state.build_items();
+            self.draw_menu_panel(state, &menu_items, phase, now);
             if state.cfg.show_instructional {
-                self.draw_instructional_buttons(state);
+                self.draw_instructional_buttons(state, &menu_items);
             }
         }
 
@@ -2889,13 +3156,18 @@ impl MenyooRenderer {
             self.draw_spooner_hud(state);
         }
 
+        #[cfg(test)]
+        let allow_ext = !self.suppress_external_hud_overlays;
+        #[cfg(not(test))]
+        let allow_ext = true;
+
         // 4d. Plugin SDK v2 custom 2D HUD overlay queue (0.00 ms atomic bypass when empty!).
-        if super::plugins::has_plugin_draw_cmds() {
+        if allow_ext && super::plugins::has_plugin_draw_cmds() {
             self.draw_plugin_overlay_cmds();
         }
 
         // 4e. Experimental IPv6/UDP P2P Co-Op floating 3D peer nametag pills (0.00 ms when idle).
-        if super::coop::should_draw_nametags() {
+        if allow_ext && super::coop::should_draw_nametags() {
             self.draw_coop_nametags(&state.cfg);
         }
 
@@ -2914,26 +3186,31 @@ impl MenyooRenderer {
         self.prev_dirty_rect = curr_rect;
     }
 
-    fn draw_menu_panel(&mut self, state: &MenyooState, phase: f32) {
+    fn draw_menu_panel(&mut self, state: &MenyooState, items: &[MenuItem], phase: f32, now: Instant) {
         if state.cfg.modern_ui {
-            self.draw_menu_panel_modern(state, phase);
+            self.draw_menu_panel_modern(state, items, phase, now);
             return;
         }
         let cfg = &state.cfg;
-        let items = state.build_items();
         let total = items.len();
         let visible_rows = total.min(MENU_MAXOP);
 
         // Exact 1:1 MAFINS `Menu.cpp` normalized geometry mapped to 1920x1080:
         // width = 0.20 (384px), center_x = 0.16 (left_x = 0.06 = 115px),
         // options top = 0.159 (172px), row_h = 0.035 (38px), footer_h = 0.0345 (37px).
+        // Clamped safely inside the 1920x1080 virtual canvas so extreme `menu_pos_x`/`y` configs
+        // or ultrawide/4K layouts never push header/footer off-screen (default `(0, 0)` untouched!).
         let menu_w = 384i32;
-        let menu_x = ((0.06 + cfg.menu_pos_x) * CANVAS_W as f32).round() as i32;
-        let list_y = ((0.159 + cfg.menu_pos_y) * CANVAS_H as f32).round() as i32;
         let banner_h = 90i32; // 0.083 * 1080 = 89.64px
         let lower_stripe_h = 22i32; // 0.020 * 1080 = 21.6px (shop-banner menus only!)
         let row_h = 38i32; // 0.035 * 1080 = 37.8px
         let footer_h = 37i32; // 0.0345 * 1080 = 37.26px
+        let menu_x = (((0.06 + cfg.menu_pos_x) * CANVAS_W as f32).round() as i32)
+            .clamp(16, CANVAS_W as i32 - menu_w - 16);
+        let max_list_y =
+            (CANVAS_H as i32 - (visible_rows as i32) * row_h - footer_h - 16).max(banner_h + lower_stripe_h + 12);
+        let list_y = (((0.159 + cfg.menu_pos_y) * CANVAS_H as f32).round() as i32)
+            .clamp(banner_h + lower_stripe_h + 12, max_list_y);
 
         // Exact `Menu.cpp` lines 374-425 shop-banner rule (`titletext_ALPHA_DIS_TEMP`):
         // ONLY shop submenus (Weapon Options, Vehicle Spawner, Menyoo Customs) draw a
@@ -2975,10 +3252,18 @@ impl MenyooRenderer {
             );
             // `Menu.cpp` line 1136: small centered title in the lower stripe. Menyoo calls
             // `setupdraw(font_title, 0.26, centred, !right, outline = false, ...)`, so no outline here.
-            let (tw, th) = self.text.measure(&title, cfg.font_title, 16, true);
+            let stripe_title = fit_text_ellipsis(
+                &mut self.text,
+                &title,
+                cfg.font_title,
+                16,
+                true,
+                menu_w - 16,
+            );
+            let (tw, th) = self.text.measure(&stripe_title, cfg.font_title, 16, true);
             self.text.draw(
                 &mut self.canvas,
-                &title,
+                &stripe_title,
                 menu_x + (menu_w - tw) / 2,
                 stripe_y + (lower_stripe_h - th) / 2,
                 cfg.font_title,
@@ -3016,7 +3301,7 @@ impl MenyooRenderer {
             } else {
                 23
             };
-            let max_title_w = menu_w - 20;
+            let max_title_w = menu_w - 68;
             let (mut tw, mut th) = self.text.measure(&title, cfg.font_title, title_px, true);
             while tw > max_title_w && title_px > 16 {
                 title_px -= 2;
@@ -3040,8 +3325,12 @@ impl MenyooRenderer {
             } else {
                 title.into_owned()
             };
+            // Reserve 54px on the right for the clickable animated Magnifying Glass Search Button.
+            let title_right_limit = menu_x + menu_w - 54;
             let tx = if cfg.centre_title {
-                menu_x + (menu_w - tw) / 2
+                (menu_x + (menu_w - tw) / 2)
+                    .min(title_right_limit - tw)
+                    .max(menu_x + 12)
             } else {
                 menu_x + 12
             };
@@ -3065,6 +3354,9 @@ impl MenyooRenderer {
             );
             hy
         };
+
+        // Clickable animated Magnifying Glass Search Button inside Classic header banner!
+        self.draw_header_search_button(state, visible_rows, cfg.accent, false, now);
 
         // --- OPTIONS BACKGROUND (`CommonMenu/Gradient_Bgd`) ---
         let list_h = (visible_rows as i32) * row_h;
@@ -3427,17 +3719,20 @@ impl MenyooRenderer {
     /// while rendering an anti-aliased SDF rounded card with soft ambient drop shadow,
     /// diagonal theme gradient header/footer, inset rounded selection pill, glowing emerald
     /// toggles, and crisp theme-tinted outer border glow across all 16 built-in themes.
-    fn draw_menu_panel_modern(&mut self, state: &MenyooState, phase: f32) {
+    fn draw_menu_panel_modern(
+        &mut self,
+        state: &MenyooState,
+        items: &[MenuItem],
+        phase: f32,
+        now: Instant,
+    ) {
         let cfg = &state.cfg;
         let pal = derive_modern_palette(cfg);
-        let items = state.build_items();
         let total = items.len();
         let visible_rows = total.min(MENU_MAXOP);
 
-        // Exact mouse hit-testing geometry (`menu.rs:3335`):
+        // Exact mouse hit-testing geometry (`menu.rs:3335`), safely clamped to the 1920x1080 canvas:
         let menu_w = 384i32;
-        let menu_x = ((0.06 + cfg.menu_pos_x) * CANVAS_W as f32).round() as i32;
-        let list_y = ((0.159 + cfg.menu_pos_y) * CANVAS_H as f32).round() as i32;
         let row_h = 38i32;
         let list_h = (visible_rows as i32) * row_h;
 
@@ -3445,6 +3740,13 @@ impl MenyooRenderer {
         let pad_v = 8i32;
         let banner_h = 84i32;
         let footer_h = 38i32;
+
+        let menu_x = (((0.06 + cfg.menu_pos_x) * CANVAS_W as f32).round() as i32)
+            .clamp(16, CANVAS_W as i32 - menu_w - 16);
+        let min_list_y = banner_h + pad_v + 12;
+        let max_list_y = (CANVAS_H as i32 - list_h - pad_v - footer_h - 16).max(min_list_y);
+        let list_y = (((0.159 + cfg.menu_pos_y) * CANVAS_H as f32).round() as i32)
+            .clamp(min_list_y, max_list_y);
 
         let body_y = list_y - pad_v;
         let body_h = list_h + pad_v * 2;
@@ -3644,7 +3946,8 @@ impl MenyooRenderer {
         } else {
             23
         };
-        let max_title_w = menu_w - 30;
+        // Reserve 54px right padding so long titles NEVER collide with the header search button.
+        let max_title_w = menu_w - 70;
         let (mut tw, mut th) = self.text.measure(&title, cfg.font_title, title_px, true);
         while tw > max_title_w && title_px > 18 {
             title_px -= 2;
@@ -3668,8 +3971,11 @@ impl MenyooRenderer {
         } else {
             title.into_owned()
         };
+        let title_right_limit = menu_x + menu_w - 54;
         let tx = if cfg.centre_title {
-            menu_x + (menu_w - tw) / 2
+            (menu_x + (menu_w - tw) / 2)
+                .min(title_right_limit - tw)
+                .max(menu_x + 14)
         } else {
             menu_x + 16
         };
@@ -3702,12 +4008,14 @@ impl MenyooRenderer {
                 MenuFont::Arial,
                 11,
                 true,
-                (menu_w - 44).max(80),
+                (menu_w - 96).max(80),
             );
             let (sw, sh) = self.text.measure(&sub_lbl, MenuFont::Arial, 11, true);
             let pill_w = sw + 18;
             let pill_h = (sh + 4).max(16);
-            let px = menu_x + (menu_w - pill_w) / 2;
+            let px = (menu_x + (menu_w - pill_w) / 2)
+                .min(title_right_limit - pill_w)
+                .max(menu_x + 14);
             let py = header_y + banner_h - pill_h - 6;
             self.canvas
                 .fill_rounded_rect(px, py, pill_w, pill_h, (pill_h as f32) * 0.5, Rgba::new(6, 12, 24, 155));
@@ -3723,6 +4031,9 @@ impl MenyooRenderer {
                 None,
             );
         }
+
+        // Clickable animated Magnifying Glass Search Button inside Modern header banner!
+        self.draw_header_search_button(state, visible_rows, pal.border, true, now);
 
         // 4. Scroll window & option rows.
         let cur_1 = state.current_op + 1;
@@ -4199,6 +4510,266 @@ impl MenyooRenderer {
         }
     }
 
+    /// Renders the clickable animated Magnifying Glass Search Button inside the Menyoo header
+    /// (both Modern Revamp & Classic UI) using exact `state.header_search_button_rect()` coordinates:
+    /// - Frosted circular glass pill (`r = 17 px`) with smooth hover brighten & accent rim glow.
+    /// - Custom analytical SDF Magnifying Glass with hover scale (`1.0 -> 1.14x`), `-12°` tilt,
+    ///   specular lens glint, and crisp shadow contrast across all 16 themes.
+    /// - Expanding quadratic-fade click ripple halo (`17 -> 33 px` over `0.38s`) + spring bounce.
+    /// - Subtle diagonal welcome glint shimmer (`0.85s` on menu open) + compact hover `"Ctrl+F"` pill.
+    fn draw_header_search_button(
+        &mut self,
+        state: &MenyooState,
+        visible_rows: usize,
+        accent: Rgba,
+        is_modern: bool,
+        now: Instant,
+    ) {
+        let (bx, by, bw, bh) = state.header_search_button_rect_for(visible_rows);
+        if bw <= 0 || bh <= 0 {
+            return;
+        }
+        let cx = bx as f32 + (bw as f32) * 0.5;
+        let cy = by as f32 + (bh as f32) * 0.5;
+        let r = ((bw.min(bh) as f32) * 0.5).max(12.0);
+
+        let raw_t = state.search_btn_hover_t.clamp(0.0, 1.0);
+        // Smooth cubic ease-out for silky hover feel.
+        let hover_t = 1.0 - (1.0 - raw_t).powi(3);
+
+        // 1. Expanding click ripple halo (`r = 17 -> 33 px` over 0.38s) + tactile press bounce.
+        let mut click_kick = 0.0f32;
+        if let Some(click_at) = state.search_btn_click_at {
+            let age = now.saturating_duration_since(click_at).as_secs_f32();
+            if age < 0.38 {
+                let t = (age / 0.38).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t) * (1.0 - t);
+                let ripple_r = r + 16.0 * ease;
+                let ripple_a = ((1.0 - t) * (1.0 - t) * 215.0).clamp(0.0, 255.0) as u8;
+                if ripple_a > 2 {
+                    self.canvas.stroke_circle(
+                        cx,
+                        cy,
+                        ripple_r,
+                        2.3 - 1.1 * t,
+                        Rgba::new(accent.r, accent.g, accent.b, ripple_a),
+                    );
+                }
+            }
+            if age < 0.24 {
+                click_kick = ((age / 0.24) * std::f32::consts::PI).sin() * 0.14;
+            }
+        }
+
+        // 2. Frosted circular glass pill + ambient drop shadow + subtle rim glow.
+        let shadow_a = (72.0 + 48.0 * hover_t) as u8;
+        self.canvas
+            .fill_circle(cx, cy + 1.8, r + 0.8, Rgba::new(0, 0, 0, shadow_a));
+        let base_glass = if is_modern {
+            Rgba::new(10, 16, 28, 148)
+        } else {
+            Rgba::new(8, 12, 22, 162)
+        };
+        let hover_glass = Rgba::new(
+            ((f32::from(base_glass.r) * 0.72) + (f32::from(accent.r) * 0.28)).min(255.0) as u8,
+            ((f32::from(base_glass.g) * 0.72) + (f32::from(accent.g) * 0.28)).min(255.0) as u8,
+            ((f32::from(base_glass.b) * 0.72) + (f32::from(accent.b) * 0.28)).min(255.0) as u8,
+            212,
+        );
+        let fill_col = mix_rgba(
+            base_glass,
+            hover_glass,
+            hover_t,
+            (f32::from(base_glass.a) + (218.0 - f32::from(base_glass.a)) * hover_t) as u8,
+        );
+        self.canvas.fill_circle(cx, cy, r, fill_col);
+
+        // 3. Welcome diagonal glass glint shimmer (`0.85s` sweep on menu open) clipped strictly inside `r`.
+        if let Some(glint_at) = state.search_btn_glint_at {
+            let age = now.saturating_duration_since(glint_at).as_secs_f32();
+            if age < 0.85 {
+                let p = (age / 0.85).clamp(0.0, 1.0);
+                // Sweep diagonal coordinate from -1.45 -> +1.45 across the glass circle.
+                let sweep = -1.45 + 2.90 * p;
+                let env = (p * std::f32::consts::PI).sin().max(0.0);
+                let x0 = (cx - r).floor().max(0.0) as i32;
+                let y0 = (cy - r).floor().max(0.0) as i32;
+                let x1 = (cx + r).ceil().min(CANVAS_W as f32 - 1.0) as i32;
+                let y1 = (cy + r).ceil().min(CANVAS_H as f32 - 1.0) as i32;
+                self.canvas.mark_dirty(x0, y0, x1 + 1, y1 + 1);
+                let r_in = r - 0.8;
+                let r_in_sq = r_in * r_in;
+                for py in y0..=y1 {
+                    let dy = py as f32 + 0.5 - cy;
+                    let dy_sq = dy * dy;
+                    let v = dy / r;
+                    for px in x0..=x1 {
+                        let dx = px as f32 + 0.5 - cx;
+                        if dx * dx + dy_sq > r_in_sq {
+                            continue;
+                        }
+                        let u = dx / r;
+                        let d_band = (u * 0.78 + v * 0.62) - sweep;
+                        let sheen = (-d_band * d_band * 12.0).exp() * env * 0.58;
+                        if sheen > 0.015 {
+                            self.canvas
+                                .blend_px(px, py, 255, 255, 255, (sheen * 255.0) as u8);
+                        }
+                    }
+                }
+            }
+        }
+
+        let idle_rim = Rgba::new(255, 255, 255, 118);
+        let hot_rim = Rgba::new(
+            ((u16::from(accent.r) * 3 + 255) / 4) as u8,
+            ((u16::from(accent.g) * 3 + 255) / 4) as u8,
+            ((u16::from(accent.b) * 3 + 255) / 4) as u8,
+            245,
+        );
+        let rim_col = mix_rgba(idle_rim, hot_rim, hover_t, (118.0 + 127.0 * hover_t) as u8);
+        self.canvas
+            .stroke_circle(cx, cy, r - 0.6, 1.2 + 0.65 * hover_t, rim_col);
+
+        // 4. Analytical anti-aliased SDF Magnifying Glass (`scale = 1.0 + 0.14*hover - click_kick`, `-12°*hover`).
+        let scale = (1.0 + 0.14 * hover_t - click_kick).clamp(0.82, 1.20);
+        let inv_scale = 1.0 / scale;
+        let theta = -12.0f32.to_radians() * hover_t;
+        let cos_t = theta.cos();
+        let sin_t = theta.sin();
+
+        let icon_r = r - 1.5;
+        let x0 = (cx - icon_r).floor().max(0.0) as i32;
+        let y0 = (cy - icon_r).floor().max(0.0) as i32;
+        let x1 = (cx + icon_r).ceil().min(CANVAS_W as f32 - 1.0) as i32;
+        let y1 = (cy + icon_r).ceil().min(CANVAS_H as f32 - 1.0) as i32;
+        self.canvas.mark_dirty(x0, y0, x1 + 1, y1 + 1);
+
+        let icon_col = mix_rgba(
+            Rgba::new(236, 244, 255, 240),
+            Rgba::new(255, 255, 255, 255),
+            hover_t,
+            255,
+        );
+        let lens_a = (26.0 + 36.0 * hover_t) as u8;
+        for py in y0..=y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..=x1 {
+                let dx = px as f32 + 0.5 - cx;
+                // Rotate + inverse-scale into canonical magnifying-glass space.
+                let lx = (dx * cos_t + dy * sin_t) * inv_scale;
+                let ly = (-dx * sin_t + dy * cos_t) * inv_scale;
+
+                // Subtle ice-tinted glass fill inside the lens circle.
+                let lens_d = sd_circle(lx, ly, -1.65, -1.65, 4.35) * scale;
+                let lens_cov = (0.5 - lens_d).clamp(0.0, 1.0);
+                if lens_cov > 0.0 {
+                    self.canvas.blend_px(
+                        px,
+                        py,
+                        180,
+                        235,
+                        255,
+                        (f32::from(lens_a) * lens_cov) as u8,
+                    );
+                }
+
+                // Soft 1px vertical drop shadow for legibility on bright themes.
+                let slx = (dx * cos_t + (dy - 1.0) * sin_t) * inv_scale;
+                let sly = (-dx * sin_t + (dy - 1.0) * cos_t) * inv_scale;
+                let sh_ring = sd_ring(slx, sly, -1.65, -1.65, 5.1, 1.15);
+                let sh_handle = sd_seg(slx, sly, 2.0, 2.0, 6.65, 6.65, 1.45);
+                let sh_cov = (0.6 - sh_ring.min(sh_handle) * scale).clamp(0.0, 1.0);
+                if sh_cov > 0.0 {
+                    self.canvas
+                        .blend_px(px, py, 0, 0, 0, (115.0 * sh_cov) as u8);
+                }
+
+                // Main magnifying-glass ring + angled handle + specular lens highlight dot.
+                let ring = sd_ring(lx, ly, -1.65, -1.65, 5.1, 1.15);
+                let handle = sd_seg(lx, ly, 2.0, 2.0, 6.65, 6.65, 1.45);
+                let body_cov = (0.55 - ring.min(handle) * scale).clamp(0.0, 1.0);
+                if body_cov > 0.0 {
+                    self.canvas.blend_px(
+                        px,
+                        py,
+                        icon_col.r,
+                        icon_col.g,
+                        icon_col.b,
+                        (f32::from(icon_col.a) * body_cov) as u8,
+                    );
+                }
+                let spec_d = sd_circle(lx, ly, -3.55, -3.55, 1.05) * scale;
+                let spec_cov = (0.5 - spec_d).clamp(0.0, 1.0);
+                if spec_cov > 0.0 {
+                    self.canvas
+                        .blend_px(px, py, 255, 255, 255, (210.0 * spec_cov) as u8);
+                }
+            }
+        }
+
+        // 5. Smooth hover `"Ctrl+F"` badge sliding cleanly below the icon (inside header banner!).
+        if hover_t > 0.15 {
+            let fade = ((hover_t - 0.15) / 0.85).clamp(0.0, 1.0);
+            let lbl = "Ctrl+F";
+            let (tw, th) = self.text.measure(lbl, MenuFont::Caps, 10, true);
+            let pill_w = tw + 12;
+            let pill_h = (th + 4).max(16);
+            let pill_x = (bx + bw - pill_w).max(bx - 16);
+            let slide_y = ((1.0 - fade) * 4.0).round() as i32;
+            let pill_y = by + bh + 3 - slide_y;
+            let bg_a = (205.0 * fade) as u8;
+            let rim_a = (195.0 * fade) as u8;
+            let txt_a = (248.0 * fade) as u8;
+            self.canvas.fill_rounded_rect(
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                (pill_h as f32) * 0.5,
+                Rgba::new(8, 13, 24, bg_a),
+            );
+            self.canvas.stroke_rounded_rect(
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                (pill_h as f32) * 0.5,
+                (pill_h as f32) * 0.5,
+                (pill_h as f32) * 0.5,
+                (pill_h as f32) * 0.5,
+                1.0,
+                Rgba::new(accent.r, accent.g, accent.b, rim_a),
+            );
+            let txt_col = Rgba::new(242, 248, 255, txt_a);
+            if fade < 0.99 {
+                self.text.draw_volatile(
+                    &mut self.canvas,
+                    lbl,
+                    pill_x + 6,
+                    pill_y + (pill_h - th) / 2,
+                    MenuFont::Caps,
+                    10,
+                    true,
+                    txt_col,
+                    None,
+                );
+            } else {
+                self.text.draw(
+                    &mut self.canvas,
+                    lbl,
+                    pill_x + 6,
+                    pill_y + (pill_h - th) / 2,
+                    MenuFont::Caps,
+                    10,
+                    true,
+                    txt_col,
+                    None,
+                );
+            }
+        }
+    }
+
     /// Floating studio / live-snapshot PNG preview card beside the main menu panel
     /// for Vehicles, Weapons, Peds, Props, and Weathers (`menyooStuff/Previews/*/*.png`).
     fn draw_preview_card(
@@ -4292,7 +4863,15 @@ impl MenyooRenderer {
                 None,
             );
             if !spec.badge.is_empty() {
-                let (bw, bh) = self.text.measure(&spec.badge, MenuFont::Arial, 11, true);
+                let badge_shown = fit_text_ellipsis(
+                    &mut self.text,
+                    &spec.badge,
+                    MenuFont::Arial,
+                    11,
+                    true,
+                    120,
+                );
+                let (bw, bh) = self.text.measure(&badge_shown, MenuFont::Arial, 11, true);
                 let pill_w = (bw + 14).min(134);
                 let pill_h = (bh + 6).max(18);
                 let px = cx + card_w - pill_w - 10;
@@ -4319,7 +4898,7 @@ impl MenyooRenderer {
                 );
                 self.text.draw(
                     &mut self.canvas,
-                    &spec.badge,
+                    &badge_shown,
                     px + 7,
                     py + (pill_h - bh) / 2,
                     MenuFont::Arial,
@@ -4435,7 +5014,15 @@ impl MenyooRenderer {
             None,
         );
         if !spec.badge.is_empty() {
-            let (bw, _) = self.text.measure(&spec.badge, MenuFont::Caps, 12, true);
+            let badge_shown = fit_text_ellipsis(
+                &mut self.text,
+                &spec.badge,
+                MenuFont::Caps,
+                12,
+                true,
+                116,
+            );
+            let (bw, _) = self.text.measure(&badge_shown, MenuFont::Caps, 12, true);
             let pill_w = (bw + 14).min(130);
             let px = cx + card_w - pill_w - 10;
             self.canvas
@@ -4443,7 +5030,7 @@ impl MenyooRenderer {
             self.canvas.fill_rect(px, cy + 25, pill_w, 2, cfg.accent);
             self.text.draw(
                 &mut self.canvas,
-                &spec.badge,
+                &badge_shown,
                 px + 7,
                 cy + 10,
                 MenuFont::Caps,
@@ -4670,7 +5257,7 @@ impl MenyooRenderer {
 
     /// Authentic GTA V bottom-right `instructional_buttons` bar (`Menu::set_opened_IB` & `draw_IB`),
     /// automatically rendering PlayStation (PS5 DualSense) analytical vector glyphs or Xbox / KB+M badges.
-    fn draw_instructional_buttons(&mut self, state: &MenyooState) {
+    fn draw_instructional_buttons(&mut self, state: &MenyooState, items: &[MenuItem]) {
         enum PromptBadge<'a> {
             Xbox(&'a str, Rgba),
             Ps(PsGlyph),
@@ -4684,7 +5271,6 @@ impl MenyooRenderer {
         } else {
             "Back"
         };
-        let items = state.build_items();
         let total = items.len();
         let on_slider = items
             .get(state.current_op)
@@ -4899,25 +5485,45 @@ impl MenyooRenderer {
         let snap = crate::host_bridge::latest_perf();
 
         if state.cfg.display_fps {
-            let text = if snap.fps > 0.05 {
+            let is_live = snap.fps > 0.05;
+            let text = if is_live {
                 format!("{:.1} FPS  ({:.1} ms)", snap.fps, snap.frame_ms)
             } else {
                 "MENYOO DX12  •  READY".to_owned()
             };
-            let (w, h) = self.text.measure(&text, MenuFont::Impact, 26, true);
+            let (w, h) = if is_live {
+                self.text.measure_volatile(&text, MenuFont::Impact, 26, true)
+            } else {
+                self.text.measure(&text, MenuFont::Impact, 26, true)
+            };
+            let bx = (right - w - 22).max(8);
             self.canvas
-                .fill_rect(right - w - 22, y - 4, w + 22, h + 10, Rgba::new(8, 10, 16, 175));
-            self.text.draw(
-                &mut self.canvas,
-                &text,
-                right - w - 11,
-                y,
-                MenuFont::Impact,
-                26,
-                true,
-                Rgba::new(112, 255, 145, 255),
-                Some((Rgba::new(0, 0, 0, 210), 1)),
-            );
+                .fill_rect(bx, y - 4, w + 22, h + 10, Rgba::new(8, 10, 16, 175));
+            if is_live {
+                self.text.draw_volatile(
+                    &mut self.canvas,
+                    &text,
+                    bx + 11,
+                    y,
+                    MenuFont::Impact,
+                    26,
+                    true,
+                    Rgba::new(112, 255, 145, 255),
+                    Some((Rgba::new(0, 0, 0, 210), 1)),
+                );
+            } else {
+                self.text.draw(
+                    &mut self.canvas,
+                    &text,
+                    bx + 11,
+                    y,
+                    MenuFont::Impact,
+                    26,
+                    true,
+                    Rgba::new(112, 255, 145, 255),
+                    Some((Rgba::new(0, 0, 0, 210), 1)),
+                );
+            }
             y += h + 16;
         }
 
@@ -4941,14 +5547,15 @@ impl MenyooRenderer {
                     snap.ram_ws_mb as f64 / 1024.0,
                 )
             };
-            let (w, h) = self.text.measure(&line, MenuFont::Arial, 17, true);
+            let (w, h) = self.text.measure_volatile(&line, MenuFont::Arial, 17, true);
+            let bx = (right - w - 20).max(8);
             self.canvas
-                .fill_rect(right - w - 20, y - 4, w + 20, h + 8, Rgba::new(8, 10, 16, 185));
-            self.canvas.fill_rect(right - w - 20, y - 4, 3, h + 8, state.cfg.accent);
-            self.text.draw(
+                .fill_rect(bx, y - 4, w + 20, h + 8, Rgba::new(8, 10, 16, 185));
+            self.canvas.fill_rect(bx, y - 4, 3, h + 8, state.cfg.accent);
+            self.text.draw_volatile(
                 &mut self.canvas,
                 &line,
-                right - w - 10,
+                bx + 10,
                 y,
                 MenuFont::Arial,
                 17,
@@ -4966,15 +5573,16 @@ impl MenyooRenderer {
                     state.world.vehs_active,
                     state.world.vehs_max,
                 );
-                let (ww, wh) = self.text.measure(&wline, MenuFont::Arial, 16, true);
+                let (ww, wh) = self.text.measure_volatile(&wline, MenuFont::Arial, 16, true);
+                let wbx = (right - ww - 20).max(8);
                 self.canvas
-                    .fill_rect(right - ww - 20, y - 4, ww + 20, wh + 8, Rgba::new(8, 10, 16, 185));
+                    .fill_rect(wbx, y - 4, ww + 20, wh + 8, Rgba::new(8, 10, 16, 185));
                 self.canvas
-                    .fill_rect(right - ww - 20, y - 4, 3, wh + 8, Rgba::new(82, 245, 145, 255));
-                self.text.draw(
+                    .fill_rect(wbx, y - 4, 3, wh + 8, Rgba::new(82, 245, 145, 255));
+                self.text.draw_volatile(
                     &mut self.canvas,
                     &wline,
-                    right - ww - 10,
+                    wbx + 10,
                     y,
                     MenuFont::Arial,
                     16,
@@ -5002,13 +5610,14 @@ impl MenyooRenderer {
                     state.world.heading_deg.rem_euclid(360.0),
                 )
             };
-            let (w, h) = self.text.measure(&text, MenuFont::Arial, 17, true);
+            let (w, h) = self.text.measure_volatile(&text, MenuFont::Arial, 17, true);
+            let bx = (right - w - 20).max(8);
             self.canvas
-                .fill_rect(right - w - 20, y - 4, w + 20, h + 8, Rgba::new(0, 0, 0, 175));
-            self.text.draw(
+                .fill_rect(bx, y - 4, w + 20, h + 8, Rgba::new(0, 0, 0, 175));
+            self.text.draw_volatile(
                 &mut self.canvas,
                 &text,
-                right - w - 10,
+                bx + 10,
                 y,
                 MenuFont::Arial,
                 17,
@@ -5040,13 +5649,14 @@ impl MenyooRenderer {
                 };
                 format!("{h12:02}:{m:02} {ampm}")
             };
-            let (w, h) = self.text.measure(&clock, MenuFont::Impact, 24, true);
+            let (w, h) = self.text.measure_volatile(&clock, MenuFont::Impact, 24, true);
+            let bx = (right - w - 20).max(8);
             self.canvas
-                .fill_rect(right - w - 20, y - 4, w + 20, h + 8, Rgba::new(8, 10, 16, 175));
-            self.text.draw(
+                .fill_rect(bx, y - 4, w + 20, h + 8, Rgba::new(8, 10, 16, 175));
+            self.text.draw_volatile(
                 &mut self.canvas,
                 &clock,
-                right - w - 10,
+                bx + 10,
                 y,
                 MenuFont::Impact,
                 24,
@@ -5074,19 +5684,8 @@ impl MenyooRenderer {
             let cy = y as f32 + r + 4.0;
             self.canvas.fill_circle(cx, cy, r + 3.0, Rgba::new(0, 0, 0, 210));
             self.canvas.fill_circle(cx, cy, r, Rgba::new(12, 16, 24, 215));
-            // Outer GTA accent ring
-            for i in 0..48 {
-                let a0 = (i as f32 / 48.0) * std::f32::consts::TAU;
-                let a1 = ((i + 1) as f32 / 48.0) * std::f32::consts::TAU;
-                self.canvas.draw_line(
-                    cx + a0.cos() * r,
-                    cy + a0.sin() * r,
-                    cx + a1.cos() * r,
-                    cy + a1.sin() * r,
-                    2.0,
-                    state.cfg.titlebox,
-                );
-            }
+            // Single-pass analytical AA accent ring (replaces 48 per-segment `draw_line` calls!).
+            self.canvas.stroke_circle(cx, cy, r, 2.0, state.cfg.titlebox);
             // 12 hour tick marks
             for i in 0..12 {
                 let ang = (i as f32 / 12.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
@@ -5139,7 +5738,7 @@ impl MenyooRenderer {
         self.canvas.fill_rect(x, y, 4, card_h, state.cfg.titlebox);
 
         let num = format!("{:03}", speed.round() as u32);
-        self.text.draw(
+        self.text.draw_volatile(
             &mut self.canvas,
             &num,
             x + 16,
@@ -5175,20 +5774,23 @@ impl MenyooRenderer {
             None,
         );
 
-        // Sleek horizontal speed gauge bar
+        // Sleek horizontal speed gauge bar (single-pass gradient span — replaces 188 `fill_rect` calls!)
         let bar_x = x + 14;
         let bar_y = y + card_h - 18;
         let bar_w = card_w - 28;
         self.canvas.fill_rect(bar_x, bar_y, bar_w, 8, Rgba::new(255, 255, 255, 34));
         let fill_w = ((bar_w as f32) * ratio).round() as i32;
         if fill_w > 0 {
-            for px in 0..fill_w {
-                let t = px as f32 / bar_w.max(1) as f32;
-                let r = (f32::from(state.cfg.titlebox.r) * (1.0 - t) + f32::from(state.cfg.accent.r) * t) as u8;
-                let g = (f32::from(state.cfg.titlebox.g) * (1.0 - t) + f32::from(state.cfg.accent.g) * t) as u8;
-                let b = (f32::from(state.cfg.titlebox.b) * (1.0 - t) + f32::from(state.cfg.accent.b) * t) as u8;
-                self.canvas.fill_rect(bar_x + px, bar_y, 1, 8, Rgba::new(r, g, b, 245));
-            }
+            self.canvas.fill_horizontal_gradient_rect(
+                bar_x,
+                bar_y,
+                fill_w,
+                8,
+                bar_w,
+                state.cfg.titlebox,
+                state.cfg.accent,
+                245,
+            );
         }
     }
 
@@ -5207,8 +5809,8 @@ impl MenyooRenderer {
             state.world.compass_cardinal(),
             deg.round() as u32 % 360
         );
-        let (lw, lh) = self.text.measure(&label, MenuFont::Caps, 18, true);
-        self.text.draw(
+        let (lw, lh) = self.text.measure_volatile(&label, MenuFont::Caps, 18, true);
+        self.text.draw_volatile(
             &mut self.canvas,
             &label,
             x + (w - lw) / 2,
@@ -5262,6 +5864,14 @@ impl MenyooRenderer {
     /// Draws crisp floating 3D-projected nametag pills for synced IPv6/UDP P2P Co-Op peers.
     fn draw_coop_nametags(&mut self, cfg: &super::config::MenyooConfig) {
         let tags = super::coop::project_peer_nametags(CANVAS_W as f32, CANVAS_H as f32);
+        self.draw_coop_nametag_list(&tags, cfg);
+    }
+
+    fn draw_coop_nametag_list(
+        &mut self,
+        tags: &[super::coop::CoopNametag],
+        cfg: &super::config::MenyooConfig,
+    ) {
         if tags.is_empty() {
             return;
         }
@@ -5269,25 +5879,39 @@ impl MenyooRenderer {
         for tag in tags {
             if !tag.screen_x.is_finite()
                 || !tag.screen_y.is_finite()
-                || tag.screen_x < -200.0
-                || tag.screen_x > CANVAS_W as f32 + 200.0
-                || tag.screen_y < -80.0
-                || tag.screen_y > CANVAS_H as f32 + 80.0
+                || tag.screen_x < -40.0
+                || tag.screen_x > CANVAS_W as f32 + 40.0
+                || tag.screen_y < -40.0
+                || tag.screen_y > CANVAS_H as f32 + 40.0
             {
                 continue;
             }
-            let caption = if tag.in_vehicle {
-                format!("{} [CAR]  {:.0}m", tag.label, tag.distance_m.max(0.0))
+            let dist_m = if tag.distance_m.is_finite() {
+                tag.distance_m.clamp(0.0, 99_999.0)
             } else {
-                format!("{}  {:.0}m", tag.label, tag.distance_m.max(0.0))
+                0.0
             };
-            let (tw, th) = self.text.measure(&caption, MenuFont::Arial, 14, true);
-            let pill_w = (tw + 26).min(340);
+            let clean_lbl: String = {
+                let t = tag.label.trim();
+                if t.is_empty() {
+                    "Peer".to_owned()
+                } else {
+                    t.chars().take(24).collect()
+                }
+            };
+            let caption = if tag.in_vehicle {
+                format!("{clean_lbl} [CAR]  {dist_m:.0}m")
+            } else {
+                format!("{clean_lbl}  {dist_m:.0}m")
+            };
+            let (tw, th) = self.text.measure_volatile(&caption, MenuFont::Arial, 14, true);
+            let pill_w = (tw + 26).clamp(64, 340);
             let pill_h = (th + 10).max(24);
             let cx = tag.screen_x.round() as i32;
             let cy = tag.screen_y.round() as i32;
             let px = (cx - pill_w / 2).clamp(8, CANVAS_W as i32 - pill_w - 8);
-            let py = (cy - pill_h - 6).clamp(8, CANVAS_H as i32 - pill_h - 8);
+            // Leave 14px bottom margin so the downward chevron at `py + pill_h + 4` never clips.
+            let py = (cy - pill_h - 6).clamp(8, CANVAS_H as i32 - pill_h - 14);
             let r = (pill_h as f32) * 0.5;
 
             self.canvas
@@ -5313,7 +5937,7 @@ impl MenyooRenderer {
                 true,
                 pill_w - 24,
             );
-            self.text.draw(
+            self.text.draw_volatile(
                 &mut self.canvas,
                 &shown,
                 px + 20,
@@ -5365,10 +5989,11 @@ impl MenyooRenderer {
                 flags
             )
         };
-        let (sw, _) = self.text.measure(&status, MenuFont::Caps, 14, true);
-        self.text.draw(
+        let status_fit = fit_text_ellipsis(&mut self.text, &status, MenuFont::Caps, 14, true, w - 24);
+        let (sw, _) = self.text.measure_volatile(&status_fit, MenuFont::Caps, 14, true);
+        self.text.draw_volatile(
             &mut self.canvas,
-            &status,
+            &status_fit,
             x + (w - sw) / 2,
             y + 11,
             MenuFont::Caps,
@@ -5377,11 +6002,18 @@ impl MenyooRenderer {
             Rgba::new(245, 250, 255, 255),
             None,
         );
-        let keys = "KEYS (MENU CLOSED):  I/J/K/L MOVE   |   U/O HEIGHT   |   N/M YAW   |   DEL DELETE";
-        let (kw, _) = self.text.measure(keys, MenuFont::Caps, 12, false);
+        let keys = fit_text_ellipsis(
+            &mut self.text,
+            "KEYS (MENU CLOSED):  I/J/K/L MOVE   |   U/O HEIGHT   |   N/M YAW   |   DEL DELETE",
+            MenuFont::Caps,
+            12,
+            false,
+            w - 24,
+        );
+        let (kw, _) = self.text.measure(&keys, MenuFont::Caps, 12, false);
         self.text.draw(
             &mut self.canvas,
-            keys,
+            &keys,
             x + (w - kw) / 2,
             y + 38,
             MenuFont::Caps,
@@ -6216,6 +6848,9 @@ mod tests {
 
     #[test]
     fn modern_and_classic_render_without_panics() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut renderer = MenyooRenderer::new();
         let mut state = MenyooState::new();
         state.is_open = true;
@@ -6398,7 +7033,14 @@ mod tests {
 
     #[test]
     fn dirty_rect_tracking_selective_clear_and_gdi_text_cache_are_exact() {
+        let _global_guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _i18n_guard = crate::i18n::test_lock();
+        let _ = crate::i18n::set_language("en");
         let mut renderer = MenyooRenderer::new();
+        // Isolate canvas dirty-rect purity from concurrent `coop::tests` / `plugins::tests` threads.
+        renderer.suppress_external_hud_overlays = true;
         let mut state = MenyooState::new();
         state.toasts.clear();
         state.is_open = false;
@@ -6551,6 +7193,10 @@ mod tests {
         );
 
         // Verify starter language packs load and render accented UTF-8 cleanly in Modern + Classic UI.
+        let _global_guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _i18n_guard = crate::i18n::test_lock();
         let repo_cfg = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config");
         if repo_cfg.join("languages").join("pt-BR.json").is_file() {
             crate::i18n::init_languages(&repo_cfg, "pt-BR");
@@ -6571,15 +7217,13 @@ mod tests {
 
     #[test]
     fn v313_gdi_handle_leak_bound_and_caps_break_clipping_audit() {
-        use windows::Win32::System::Threading::{
-            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
-        };
-
-        // 1. Measure exact process GDI object count before creating and exercising TextRasterizer
+        // 1. Track exact per-instance GDI handle creations vs deletions (HDC + HBITMAP + HFONT)
         //    across >120 distinct font sizes/styles (exceeding MAX_FONT_CACHE = 64) and after Drop.
-        let before = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        //    Fully deterministic and race-free under parallel `cargo test --workspace`!
+        let live_counter;
         {
             let mut rast = TextRasterizer::new();
+            live_counter = rast.gdi_live_handles.clone();
             let mut canvas = Canvas::new();
             for sz in 10..=90 {
                 let _ = rast.measure("Sample Menu Label", MenuFont::Arial, sz, sz % 2 == 0);
@@ -6599,6 +7243,11 @@ mod tests {
                     "font cache exceeded cap: {}",
                     rast.fonts.len()
                 );
+                assert!(
+                    live_counter.load(std::sync::atomic::Ordering::Relaxed)
+                        <= (MAX_FONT_CACHE as isize) + 2,
+                    "live GDI handles exceeded MAX_FONT_CACHE + HDC + HBITMAP"
+                );
             }
             // MenuFont::Caps must measure identically to its uppercase draw text!
             let lower_w = rast.measure("appearance wardrobe", MenuFont::Caps, 12, true).0;
@@ -6614,10 +7263,150 @@ mod tests {
                 "fitted text exceeded max_w=180"
             );
         }
-        let after = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
         assert_eq!(
-            after, before,
-            "GDI handle leak detected: before={before} after={after}"
+            live_counter.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "GDI handle leak detected after TextRasterizer::drop!"
         );
+    }
+
+    #[test]
+    fn v314_render_measure_cache_volatile_hud_bounds_and_nametag_safety() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut renderer = MenyooRenderer::new();
+        let mut state = MenyooState::new();
+
+        // 1. Measure cache hits on repeated measurements + draw() cross-populates measure_cache!
+        let _ = renderer.text.draw(
+            &mut renderer.canvas,
+            "Cross Populate Check",
+            10,
+            10,
+            MenuFont::Arial,
+            16,
+            true,
+            Rgba::new(255, 255, 255, 255),
+            None,
+        );
+        let mh0 = renderer.text.measure_cache_hits;
+        let mm0 = renderer.text.measure_cache_misses;
+        let _ = renderer.text.measure("Cross Populate Check", MenuFont::Arial, 16, true);
+        assert_eq!(renderer.text.measure_cache_hits, mh0 + 1);
+        assert_eq!(renderer.text.measure_cache_misses, mm0);
+
+        // 2. Volatile 60 Hz HUD readouts must NOT pollute glyph_cache or measure_cache!
+        let g_before = renderer.text.glyph_cache.len();
+        let m_before = renderer.text.measure_cache.len();
+        for i in 0..300 {
+            let fps_str = format!("{}.{} FPS  ({}.{} ms)", 30 + (i % 90), i % 10, 11 + (i % 20), i % 10);
+            let _ = renderer.text.measure_volatile(&fps_str, MenuFont::Impact, 26, true);
+            let _ = renderer.text.draw_volatile(
+                &mut renderer.canvas,
+                &fps_str,
+                1600,
+                180,
+                MenuFont::Impact,
+                26,
+                true,
+                Rgba::new(112, 255, 145, 255),
+                None,
+            );
+        }
+        assert_eq!(renderer.text.glyph_cache.len(), g_before);
+        assert_eq!(renderer.text.measure_cache.len(), m_before);
+
+        // 3. Extreme menu_pos_x/y values clamp cleanly inside the 1920x1080 virtual canvas (Modern + Classic).
+        state.is_open = true;
+        state.cfg.menu_pos_x = 5.0;
+        state.cfg.menu_pos_y = -5.0;
+        state.cfg.display_speedo = true;
+        state.cfg.display_compass = true;
+        state.cfg.display_analogue_clock = true;
+        for modern in [true, false] {
+            state.cfg.modern_ui = modern;
+            renderer.render(&state);
+            let r = renderer.last_upload_rect().expect("clamped menu rect");
+            assert!(r[0] < r[2] && r[2] <= CANVAS_W);
+            assert!(r[1] < r[3] && r[3] <= CANVAS_H);
+        }
+
+        // 4. Co-Op 3D nametags clamp NaN distance, empty label, bottom chevron & far-offscreen peers safely!
+        let tags = vec![
+            super::super::coop::CoopNametag {
+                label: "   ".to_owned(),
+                distance_m: f32::NAN,
+                screen_x: 960.0,
+                screen_y: CANVAS_H as f32 + 20.0,
+                in_vehicle: true,
+            },
+            super::super::coop::CoopNametag {
+                label: "Offscreen Far Left Peer".to_owned(),
+                distance_m: 42.0,
+                screen_x: -180.0,
+                screen_y: 500.0,
+                in_vehicle: false,
+            },
+        ];
+        renderer.canvas.clear();
+        renderer.canvas.dirty_rect = None;
+        renderer.draw_coop_nametag_list(&tags, &state.cfg);
+        let nr = renderer.canvas.dirty_rect.expect("visible clamped nametag rect");
+        assert!(nr[3] <= CANVAS_H, "chevron overflowed bottom canvas edge: {nr:?}");
+        assert!(nr[0] >= 800, "far-offscreen left peer (-180) should have been culled: {nr:?}");
+    }
+
+    #[test]
+    fn v314_animated_header_search_button_renders_in_modern_and_classic() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut renderer = MenyooRenderer::new();
+        renderer.suppress_external_hud_overlays = true;
+        let mut state = MenyooState::new();
+        state.is_open = true;
+        state.cfg.titlebox_globe = false;
+
+        for modern in [true, false] {
+            state.cfg.modern_ui = modern;
+            let (bx, by, bw, bh) = state.header_search_button_rect();
+            assert_eq!((bw, bh), (34, 34));
+
+            // 1. Idle state renders frosted pill + SDF magnifying glass inside header rect.
+            state.search_btn_hovered = false;
+            state.search_btn_hover_t = 0.0;
+            state.search_btn_click_at = None;
+            state.search_btn_glint_at = None;
+            renderer.render(&state);
+            let idle_snap: Vec<u32> = ((by as usize)..((by + bh) as usize))
+                .flat_map(|y| {
+                    renderer.canvas.pixels[y * CANVAS_W + (bx as usize)..y * CANVAS_W + ((bx + bw) as usize)]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert!(idle_snap.iter().any(|&p| p != 0), "idle search button pixels missing (modern={modern})");
+
+            // 2. Hover + welcome glint + click ripple visibly animate pixels & stay inside canvas!
+            state.search_btn_hovered = true;
+            state.search_btn_hover_t = 1.0;
+            state.search_btn_click_at = Some(Instant::now() - std::time::Duration::from_millis(120));
+            state.search_btn_glint_at = Some(Instant::now() - std::time::Duration::from_millis(300));
+            renderer.render(&state);
+            let hover_snap: Vec<u32> = ((by as usize)..((by + bh) as usize))
+                .flat_map(|y| {
+                    renderer.canvas.pixels[y * CANVAS_W + (bx as usize)..y * CANVAS_W + ((bx + bw) as usize)]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_ne!(
+                idle_snap, hover_snap,
+                "hovered/clicked search button must visually animate (modern={modern})"
+            );
+            let r = renderer.last_upload_rect().expect("animated button rect");
+            assert!(r[0] < r[2] && r[2] <= CANVAS_W && r[1] < r[3] && r[3] <= CANVAS_H);
+        }
     }
 }

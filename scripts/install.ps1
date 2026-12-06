@@ -152,11 +152,13 @@ function Invoke-CoopFirewallRule([switch]$Remove) {
     $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=in action=allow protocol=UDP localport=7788,27016 enable=yes
     $rcIn = $LASTEXITCODE
     $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=out action=allow protocol=UDP localport=7788,27016 enable=yes
-    $rcOut = $LASTEXITCODE
-    if ($rcIn -ne 0 -or $rcOut -ne 0) {
-        throw "netsh advfirewall failed (in=$rcIn, out=$rcOut)"
+    $rcOutLocal = $LASTEXITCODE
+    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=out action=allow protocol=UDP remoteport=7788,27016 enable=yes
+    $rcOutRemote = $LASTEXITCODE
+    if ($rcIn -ne 0 -or $rcOutLocal -ne 0 -or $rcOutRemote -ne 0) {
+        throw "netsh advfirewall failed (in=$rcIn, outLocal=$rcOutLocal, outRemote=$rcOutRemote)"
     }
-    Write-Host "[Firewall] Added Inbound & Outbound UDP 7788, 27016 rule '$COOP_FW_RULE_NAME'." -ForegroundColor Green
+    Write-Host "[Firewall] Added Inbound & Outbound UDP 7788, 27016 rules '$COOP_FW_RULE_NAME'." -ForegroundColor Green
 }
 
 function Show-Banner {
@@ -976,7 +978,10 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
         throw "Could not find dxgi.dll."
     }
     $dstDll = Join-Path $Dir "dxgi.dll"
-    $marker = Join-Path $Dir "menyooStuff\.menyoo_dxgi_installed"
+    $chainDll = Join-Path $Dir "dxgi_chain.dll"
+    $stuff = Join-Path $Dir "menyooStuff"
+    $marker = Join-Path $stuff ".menyoo_dxgi_installed"
+    $thirdPartyChainMark = Join-Path $stuff ".menyoo_chained_from_thirdparty_dxgi"
 
     # Clean up any accidental self-backup of an older Menyoo dxgi.dll from a prior manual install.
     $bak = "$dstDll.bak"
@@ -984,25 +989,69 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
         Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
         Write-Host "[Upgrade] Removed stale Menyoo self-backup: $bak" -ForegroundColor Yellow
     }
+    if ((Test-Path -LiteralPath $chainDll) -and (Test-IsMenyooProxyDll $chainDll)) {
+        Remove-Item -LiteralPath $chainDll -Force -ErrorAction SilentlyContinue
+        Write-Host "[Upgrade] Removed stale Menyoo self-chain DLL: $chainDll" -ForegroundColor Yellow
+    }
 
-    # Back up any non-Menyoo dxgi.dll (e.g. ReShade / OptiScaler / Special K) for automatic chain-loading.
-    if ((Test-Path -LiteralPath $dstDll) -and (-not (Test-Path -LiteralPath $marker)) -and (-not (Test-IsMenyooProxyDll $dstDll))) {
-        if (-not (Test-Path -LiteralPath $bak)) {
-            Copy-Item -LiteralPath $dstDll -Destination $bak -Force
-            Write-Host "[Backup] Existing third-party dxgi.dll saved to $bak (will auto-chain)" -ForegroundColor Yellow
+    # Preserve ANY non-Menyoo dxgi.dll (camera mod, ultrawide mod, ReShade, OptiScaler, Special K)
+    # as `dxgi_chain.dll` (or `dxgi.dll.bak` if a different third-party `dxgi_chain.dll` already exists)
+    # so users NEVER lose another mod's dxgi.dll -- even when reinstalling over a previous install!
+    $preservedThirdPartyTarget = ""
+    if ((Test-Path -LiteralPath $dstDll -PathType Leaf) -and (-not (Test-IsMenyooProxyDll $dstDll))) {
+        $modDesc = ""
+        $modKb = 0
+        try {
+            $fi = Get-Item -LiteralPath $dstDll -ErrorAction SilentlyContinue
+            if ($fi) {
+                $modKb = [math]::Round($fi.Length / 1KB, 1)
+                $vi = $fi.VersionInfo
+                if ($vi) {
+                    $parts = @($vi.ProductName, $vi.FileDescription) | Where-Object { $_ -and $_.Trim() } | Select-Object -Unique
+                    if ($parts.Count -gt 0) { $modDesc = ($parts -join " / ").Trim() }
+                }
+            }
+        } catch {}
+        $modTag = if ($modDesc) { "$modDesc ($modKb KB)" } else { "$modKb KB third-party mod DLL" }
+
+        if (-not (Test-Path -LiteralPath $chainDll -PathType Leaf)) {
+            Copy-Item -LiteralPath $dstDll -Destination $chainDll -Force
+            $preservedThirdPartyTarget = $chainDll
+        } else {
+            # Another third-party dxgi_chain.dll is already chained; keep it intact and back up this dxgi.dll to dxgi.dll.bak.
+            $sameAsChain = $false
+            try {
+                $hDst = (Get-FileHash -LiteralPath $dstDll -Algorithm SHA256).Hash
+                $hChain = (Get-FileHash -LiteralPath $chainDll -Algorithm SHA256).Hash
+                $sameAsChain = ($hDst -eq $hChain)
+            } catch {}
+            if (-not $sameAsChain) {
+                Copy-Item -LiteralPath $dstDll -Destination $bak -Force
+                $preservedThirdPartyTarget = $bak
+            } else {
+                $preservedThirdPartyTarget = $chainDll
+            }
         }
+        Write-Host ""
+        Write-Host "  [!] EXISTING THIRD-PARTY 'dxgi.dll' DETECTED ($modTag)!" -ForegroundColor Yellow
+        Write-Host "      Preserved safely as: $(Split-Path -Leaf $preservedThirdPartyTarget) (NOT deleted or overwritten!)" -ForegroundColor Green
+        Write-Host "      Menyoo DX12 will automatically chain-load it on startup so BOTH mods work together" -ForegroundColor Green
+        Write-Host "      (e.g. camera / ultrawide / ReShade / OptiScaler), and Uninstall restores your original dxgi.dll." -ForegroundColor Cyan
+        Write-Host ""
     }
 
     Copy-ProxyDllSafe $srcDll $dstDll $Dir
     try { Unblock-File -LiteralPath $dstDll -ErrorAction SilentlyContinue } catch {}
-    $stuff = Join-Path $Dir "menyooStuff"
     Stage-StuffDir $stuff
     Set-Content -LiteralPath $marker -Value "menyoo-dx12-proxy" -Encoding ASCII
+    if ($preservedThirdPartyTarget -and ($preservedThirdPartyTarget -ieq $chainDll)) {
+        Set-Content -LiteralPath $thirdPartyChainMark -Value "dxgi.dll" -Encoding ASCII
+    }
     Register-InstalledMenyooDir $Dir
     Resolve-ConflictingUltrawideDxgi $Dir $stuff $AllowRedirect
     try {
-        if (Test-Path -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -PathType Leaf) {
-            Unblock-File -LiteralPath (Join-Path $Dir "dxgi_chain.dll") -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $chainDll -PathType Leaf) {
+            Unblock-File -LiteralPath $chainDll -ErrorAction SilentlyContinue
         }
         Unblock-MenyooFiles $stuff
     } catch {}
@@ -1014,7 +1063,13 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
 title Menyoo DX12 - Uninstaller
 echo Removing Menyoo DX12 (dxgi.dll, menyooStuff, Uninstall-Menyoo.cmd)...
 if exist "%~dp0dxgi.dll" del /f /q "%~dp0dxgi.dll"
-if exist "%~dp0dxgi.dll.bak" (
+if exist "%~dp0menyooStuff\.menyoo_chained_from_thirdparty_dxgi" (
+    if exist "%~dp0dxgi_chain.dll" if not exist "%~dp0dxgi.dll" (
+        ren "%~dp0dxgi_chain.dll" "dxgi.dll"
+        echo Restored previous third-party dxgi.dll from dxgi_chain.dll.
+    )
+)
+if exist "%~dp0dxgi.dll.bak" if not exist "%~dp0dxgi.dll" (
     ren "%~dp0dxgi.dll.bak" "dxgi.dll"
     echo Restored previous dxgi.dll from backup.
 )
@@ -1246,17 +1301,22 @@ function Uninstall-FromGameFolder([string]$Dir) {
             Write-Host "[Uninstall] Skipped $dstDll (does not look like Menyoo DX12 proxy — left untouched)" -ForegroundColor Yellow
         }
     }
+    $chainMark  = Join-Path $stuff ".menyoo_chained_from_ultrawide"
+    $thirdPartyChainMark = Join-Path $stuff ".menyoo_chained_from_thirdparty_dxgi"
+    $chainDll   = Join-Path $Dir "dxgi_chain.dll"
+    $uwDir      = Join-Path $Dir "ultrawide"
+    $uwDll      = Join-Path $uwDir "dxgi.dll"
+    $uwDisabled = "$uwDll.disabled"
+    if ((Test-Path -LiteralPath $thirdPartyChainMark -PathType Leaf) -and (Test-Path -LiteralPath $chainDll -PathType Leaf) -and (-not (Test-Path -LiteralPath $dstDll -PathType Leaf))) {
+        Move-Item -LiteralPath $chainDll -Destination $dstDll -Force
+        Write-Host "[Uninstall] Restored previous third-party dxgi.dll from dxgi_chain.dll." -ForegroundColor Yellow
+    }
     if (Test-Path -LiteralPath $bak -PathType Leaf) {
         if (-not (Test-Path -LiteralPath $dstDll -PathType Leaf)) {
             Move-Item -LiteralPath $bak -Destination $dstDll -Force
             Write-Host "[Uninstall] Restored previous third-party dxgi.dll from backup." -ForegroundColor Yellow
         }
     }
-    $chainMark  = Join-Path $stuff ".menyoo_chained_from_ultrawide"
-    $chainDll   = Join-Path $Dir "dxgi_chain.dll"
-    $uwDir      = Join-Path $Dir "ultrawide"
-    $uwDll      = Join-Path $uwDir "dxgi.dll"
-    $uwDisabled = "$uwDll.disabled"
     if ((Test-Path -LiteralPath $chainMark -PathType Leaf) -and (Test-Path -LiteralPath $chainDll -PathType Leaf) -and (-not (Test-Path -LiteralPath $uwDll -PathType Leaf))) {
         if (-not (Test-Path -LiteralPath $uwDir -PathType Container)) {
             New-Item -ItemType Directory -Path $uwDir -Force | Out-Null

@@ -15,8 +15,11 @@ use std::time::{Duration, Instant};
 use super::hook::{self, MainThreadCmd};
 
 const MAX_REPEAT_COUNT: usize = 100;
+const MAX_REPEAT_DEPTH: usize = 8;
 const MAX_EXPANDED_STEPS: usize = 4096;
 const MAX_CONCURRENT_SCRIPTS: usize = 8;
+const MAX_SCRIPT_FILE_BYTES: u64 = 256 * 1024;
+const MAX_SCANNED_SCRIPTS: usize = 128;
 
 /// One parsed instruction inside an embedded `.ms` / `.txt` macro script.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +102,9 @@ pub fn reload_scripts() -> usize {
     let mut entries = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for ent in rd.flatten() {
+            if entries.len() >= MAX_SCANNED_SCRIPTS {
+                break;
+            }
             let p = ent.path();
             if !p.is_file() {
                 continue;
@@ -114,6 +120,13 @@ pub fn reload_scripts() -> usize {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("ms") || e.eq_ignore_ascii_case("txt"));
             if !ext_ok {
+                continue;
+            }
+            if ent
+                .metadata()
+                .map(|m| m.len() > MAX_SCRIPT_FILE_BYTES)
+                .unwrap_or(false)
+            {
                 continue;
             }
             let Ok(src) = std::fs::read_to_string(&p) else {
@@ -195,6 +208,15 @@ pub fn run_script_by_name(query: &str) -> Result<String, String> {
 }
 
 fn start_script_from_entry(entry: &ScriptEntry) -> Result<String, String> {
+    if let Ok(meta) = std::fs::metadata(&entry.path)
+        && meta.len() > MAX_SCRIPT_FILE_BYTES
+    {
+        return Err(format!(
+            "{} exceeds {} KiB script size limit",
+            entry.filename,
+            MAX_SCRIPT_FILE_BYTES / 1024
+        ));
+    }
     let src = std::fs::read_to_string(&entry.path)
         .map_err(|e| format!("Failed reading {}: {e}", entry.filename))?;
     let steps = parse_script_source(&src);
@@ -398,11 +420,16 @@ fn parse_bool_token(tok: &str) -> bool {
     )
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 /// Parses `.ms` / `.txt` script text into a flat bounded list of [`ScriptStep`]s,
 /// expanding nested `repeat <N> ... end` blocks safely (capped at `MAX_EXPANDED_STEPS`).
 pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut stack: Vec<(usize, Vec<ScriptStep>)> = vec![(1, Vec::new())];
+    let mut ignored_repeat_depth = 0usize;
     for raw in src.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
@@ -413,18 +440,25 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
         let rest = parts.next().unwrap_or("").trim();
 
         if cmd == "repeat" {
-            let count = rest
-                .split_whitespace()
-                .next()
-                .and_then(|t| t.parse::<usize>().ok())
-                .unwrap_or(1)
-                .clamp(1, MAX_REPEAT_COUNT);
-            if stack.len() < 8 {
+            let count = match rest.split_whitespace().next() {
+                Some(tok) => tok
+                    .parse::<usize>()
+                    .map(|n| n.min(MAX_REPEAT_COUNT))
+                    .unwrap_or(1),
+                None => 1,
+            };
+            if stack.len() < MAX_REPEAT_DEPTH && ignored_repeat_depth == 0 {
                 stack.push((count, Vec::new()));
+            } else {
+                ignored_repeat_depth += 1;
             }
             continue;
         }
         if cmd == "end" {
+            if ignored_repeat_depth > 0 {
+                ignored_repeat_depth -= 1;
+                continue;
+            }
             if stack.len() > 1
                 && let Some((count, body)) = stack.pop()
                 && let Some((_, parent)) = stack.last_mut()
@@ -443,20 +477,33 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
             }
             continue;
         }
+        if ignored_repeat_depth > 0 {
+            continue;
+        }
 
         let step = match cmd.as_str() {
             "notify" => {
                 if rest.is_empty() {
                     None
                 } else if let Some((t, b)) = rest.split_once('|') {
-                    Some(ScriptStep::Notify {
-                        title: t.trim().to_owned(),
-                        body: b.trim().to_owned(),
-                    })
+                    let title = truncate_chars(t.trim(), 64);
+                    let body = truncate_chars(b.trim(), 240);
+                    if title.is_empty() && body.is_empty() {
+                        None
+                    } else {
+                        Some(ScriptStep::Notify {
+                            title: if title.is_empty() {
+                                "Macro Script".to_owned()
+                            } else {
+                                title
+                            },
+                            body,
+                        })
+                    }
                 } else {
                     Some(ScriptStep::Notify {
                         title: "Macro Script".to_owned(),
-                        body: rest.to_owned(),
+                        body: truncate_chars(rest, 240),
                     })
                 }
             }
@@ -471,7 +518,11 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
                     .filter(|t| !t.is_empty())
                     .filter_map(|t| t.parse::<f32>().ok())
                     .collect();
-                if nums.len() >= 3 && nums[..3].iter().all(|v| v.is_finite()) {
+                if nums.len() >= 3
+                    && nums[..3]
+                        .iter()
+                        .all(|v| v.is_finite() && v.abs() < 100_000.0)
+                {
                     Some(ScriptStep::Teleport([nums[0], nums[1], nums[2]]))
                 } else {
                     None
@@ -502,6 +553,7 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
                 let mut toks = rest.split_whitespace();
                 toks.next()
                     .and_then(parse_u64_token)
+                    .and_then(|h| u32::try_from(h).ok())
                     .filter(|&h| h != 0)
                     .map(|h| {
                         let qty = toks
@@ -510,7 +562,7 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
                             .unwrap_or(1)
                             .clamp(1, 99);
                         ScriptStep::GiveItem {
-                            item_hash32: h as u32,
+                            item_hash32: h,
                             quantity: qty,
                         }
                     })
@@ -519,11 +571,16 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
                 let mut toks = rest.split_whitespace();
                 toks.next()
                     .and_then(parse_u64_token)
+                    .and_then(|h| u32::try_from(h).ok())
                     .filter(|&h| h != 0)
                     .map(|h| {
-                        let vh = toks.next().and_then(parse_u64_token).unwrap_or(0) as u32;
+                        let vh = toks
+                            .next()
+                            .and_then(parse_u64_token)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
                         ScriptStep::EquipItem {
-                            item_hash32: h as u32,
+                            item_hash32: h,
                             var_hash32: vh,
                         }
                     })
@@ -533,7 +590,7 @@ pub fn parse_script_source(src: &str) -> Vec<ScriptStep> {
                 toks.next().and_then(|t| t.parse::<i32>().ok()).map(|w| {
                     let lock = toks.next().map(parse_bool_token).unwrap_or(false);
                     ScriptStep::SetWeather {
-                        weather_id: w,
+                        weather_id: w.clamp(-1, 64),
                         lock,
                     }
                 })
@@ -597,6 +654,9 @@ mod tests {
 
     #[test]
     fn script_parser_repeat_blocks_and_nonblocking_runner_roundtrip() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         stop_all_scripts();
         assert!(!has_running_scripts());
 
@@ -662,6 +722,63 @@ mod tests {
 
         stop_all_scripts();
         assert!(!has_running_scripts());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v314_script_edge_cases_deep_repeat_zero_truncation_and_size_cap() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stop_all_scripts();
+
+        // 1. `repeat 0` skips body cleanly; overflowing u32 hashes & out-of-range coords rejected.
+        let src = r#"
+            repeat 0
+                notify Skipped | Should not run
+            end
+            give_item 0x100000000 5
+            equip_item 0x100000000 0x1
+            teleport 999999.0 0.0 0.0
+            teleport NaN 1.0 2.0
+            set_weather 999 on
+            notify |
+        "#;
+        let steps = parse_script_source(src);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0], ScriptStep::SetWeather { weather_id: 64, lock: true });
+
+        // 2. Excessively nested `repeat` (> MAX_REPEAT_DEPTH) must NOT corrupt outer blocks on `end`.
+        let mut deep = String::from("repeat 2\nnotify Outer | Before\n");
+        for _ in 0..10 {
+            deep.push_str("repeat 2\n");
+        }
+        deep.push_str("notify Deep | Ignored\n");
+        for _ in 0..10 {
+            deep.push_str("end\n");
+        }
+        deep.push_str("notify Outer | After\nend\n");
+        let deep_steps = parse_script_source(&deep);
+        let outer_after = deep_steps
+            .iter()
+            .filter(|s| matches!(s, ScriptStep::Notify { body, .. } if body == "After"))
+            .count();
+        assert_eq!(outer_after, 2, "outer repeat block must survive excess nesting");
+
+        // 3. Oversized (> 256 KiB) `.txt` files in `scripts/` are skipped without stalling hot-reload.
+        let dir = std::env::temp_dir().join(format!("menyoo_scripts_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("scripts").join("huge_log.txt"),
+            "notify Big | Line\n".repeat(20_000),
+        )
+        .unwrap();
+        std::fs::write(dir.join("scripts").join("small.ms"), "notify Ok | Ready\n").unwrap();
+        init_scripts(&dir);
+        let list = list_scripts();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].filename, "small.ms");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

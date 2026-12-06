@@ -36,17 +36,19 @@ pub mod trainer;
 mod loadouts;
 mod voice_catalog;
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
 };
 
 use menu::{BRIDGE, MenyooState};
@@ -114,7 +116,24 @@ static XINPUT_LAST_PROBE_MS: [AtomicU64; 4] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+/// Round-robin cursor & timestamp to stagger disconnected XInput probes (max 1 slot per 250 ms
+/// instead of a 4-slot 4-6 ms driver stall burst every second for KB+M / PlayStation-only users!).
+static XINPUT_NEXT_DISCONN_SLOT: AtomicUsize = AtomicUsize::new(0);
+static XINPUT_LAST_DISCONN_TICK_MS: AtomicU64 = AtomicU64::new(0);
+/// Fast relaxed flag avoiding `Once::call_once` synchronization overhead on every `Present()` frame.
+static INPUT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+/// Exact DX12 swapchain HWND recorded by `dxgi.dll` so multi-monitor / mixed-DPI mouse mapping
+/// targets the true render-target window rather than any transient IME/popup foreground HWND.
+static SWAPCHAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 const XINPUT_DISCONNECTED_REPROBE_MS: u64 = 1000;
+const XINPUT_DISCONNECTED_STAGGER_MS: u64 = 250;
+/// Strict `>= 50%` analog stick & trigger thresholds for controller-activity arbitration across
+/// XInput, WinMM, and RawHID so mild stick drift (`< 50%` / `<= 16384`) NEVER wakes navigation or
+/// hijacks active controller focus / glyphs from another pad!
+const PAD_ACTIVITY_STICK_I16: u16 = 16_384;
+const PAD_ACTIVITY_STICK_WINMM: i32 = 16_384;
+const PAD_ACTIVITY_STICK_NORM: f32 = 0.50;
+const PAD_ACTIVITY_TRIGGER_U8: u8 = 48;
 const JOY_IDLE_RESCAN_MS: u64 = 250;
 const RAW_HID_STALE_MS: u64 = 500;
 const HOST_XINPUT_STALE_MS: u64 = 400;
@@ -362,6 +381,12 @@ pub fn notify_mouse_wheel(delta: i32) {
     push_mouse_wheel(delta);
 }
 
+/// Records the active DirectX 12 swapchain `HWND` (or `0` on `WM_NCDESTROY`) so mouse hit-testing
+/// maps cursor coordinates cleanly on multi-monitor / mixed-DPI displays.
+pub fn set_swapchain_hwnd(hwnd: usize) {
+    SWAPCHAIN_HWND.store(hwnd, Ordering::Release);
+}
+
 /// Forwards a fresh (non-repeat) `WM_KEYDOWN` / `WM_SYSKEYDOWN` edge for Menyoo's configured open
 /// key (`open_vk`) directly from the swapchain's subclassed `HWND`. Deduplicated cleanly against
 /// the 125 Hz `GetAsyncKeyState` poller so a single press can never double-toggle.
@@ -406,7 +431,7 @@ pub fn notify_focus_lost() {
     PAD_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
 }
 
-fn reset_focus_input_state() {
+fn reset_focus_input_state(clear_latches: bool) {
     PREV_RELOAD.store(false, Ordering::Relaxed);
     PREV_OPEN_KEY.store(false, Ordering::Relaxed);
     PREV_F6.store(false, Ordering::Relaxed);
@@ -425,8 +450,10 @@ fn reset_focus_input_state() {
     BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
     KEY_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
     PAD_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
-    clear_capture_close_latch();
-    clear_menu_close_nav_latch();
+    if clear_latches {
+        clear_capture_close_latch();
+        clear_menu_close_nav_latch();
+    }
     if let Ok(mut prev) = PREV_KEYS.lock() {
         prev.fill(false);
     }
@@ -1821,7 +1848,10 @@ fn joy_has_activity(info: &JoyInfoEx, has_pov: bool) -> bool {
     let pov_active = has_pov && info.dw_pov != JOY_POVCENTERED && info.dw_pov < 36000;
     let lx_delta = (info.dw_xpos.min(65535) as i32 - 32767).abs();
     let ly_delta = (info.dw_ypos.min(65535) as i32 - 32767).abs();
-    info.dw_buttons != 0 || pov_active || lx_delta > 8000 || ly_delta > 8000
+    info.dw_buttons != 0
+        || pov_active
+        || lx_delta > PAD_ACTIVITY_STICK_WINMM
+        || ly_delta > PAD_ACTIVITY_STICK_WINMM
 }
 
 #[inline]
@@ -1843,7 +1873,10 @@ fn read_joy_pos_ex(get_pos_ex: JoyGetPosExFn, slot: u32) -> Option<JoyInfoEx> {
 #[inline]
 fn pad_sample_from_joy(info: &JoyInfoEx, pad_kind: u8, has_pov: bool) -> PadSample {
     let (mask, lt, rt, lx, ly) = translate_joy_to_bridge(info, pad_kind, has_pov);
-    let active = joy_has_activity(info, has_pov) || mask != 0 || lt > 12 || rt > 12;
+    let active = joy_has_activity(info, has_pov)
+        || mask != 0
+        || lt >= PAD_ACTIVITY_TRIGGER_U8
+        || rt >= PAD_ACTIVITY_TRIGGER_U8;
     PadSample {
         mask,
         lt,
@@ -1920,6 +1953,8 @@ pub fn note_raw_hid_gamepad(mask: u32, lt: u8, rt: u8, lx: f32, ly: f32, pad_kin
     RAW_HID_PAD_LY_BITS.store(ly.to_bits(), Ordering::Relaxed);
     RAW_HID_PAD_KIND.store(pad_kind, Ordering::Relaxed);
     RAW_HID_PAD_LAST_MS.store(monotonic_ms(), Ordering::Release);
+    // Clear any post-close latched nav bits immediately when physically released on RawHID pads!
+    sync_menu_close_nav_latch_release(mask);
 }
 
 /// Lock-free ingestion of live unmasked `XInputGetState` reads snooped by `dxgi.dll`'s host IAT
@@ -1984,7 +2019,12 @@ pub fn note_host_sdl_gamepad_button(btn: i32, pressed: bool) {
 
 fn read_fresh_host_sdl_sample(now_ms: u64) -> Option<PadSample> {
     let last = HOST_SDL_LAST_MS.load(Ordering::Acquire);
-    if last == 0 || now_ms.saturating_sub(last) > HOST_SDL_STALE_MS {
+    if last == 0 {
+        return None;
+    }
+    if now_ms.saturating_sub(last) > HOST_SDL_STALE_MS {
+        // Actively clear stale snooped SDL buttons on hot-unplug / BT timeout so reconnects start clean.
+        clear_host_sdl_gamepad();
         return None;
     }
     let mask = HOST_SDL_BUTTONS.load(Ordering::Relaxed);
@@ -2009,7 +2049,15 @@ fn read_fresh_host_sdl_sample(now_ms: u64) -> Option<PadSample> {
 
 fn read_fresh_raw_hid_sample(now_ms: u64) -> Option<PadSample> {
     let last = RAW_HID_PAD_LAST_MS.load(Ordering::Acquire);
-    if last == 0 || now_ms.saturating_sub(last) > RAW_HID_STALE_MS {
+    if last == 0 {
+        return None;
+    }
+    if now_ms.saturating_sub(last) > RAW_HID_STALE_MS {
+        RAW_HID_PAD_MASK.store(0, Ordering::Relaxed);
+        RAW_HID_PAD_TRIGS.store(0, Ordering::Relaxed);
+        RAW_HID_PAD_LX_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        RAW_HID_PAD_LY_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        RAW_HID_PAD_LAST_MS.store(0, Ordering::Release);
         return None;
     }
     let mask = RAW_HID_PAD_MASK.load(Ordering::Relaxed);
@@ -2019,7 +2067,11 @@ fn read_fresh_raw_hid_sample(now_ms: u64) -> Option<PadSample> {
     let lx = f32::from_bits(RAW_HID_PAD_LX_BITS.load(Ordering::Relaxed));
     let ly = f32::from_bits(RAW_HID_PAD_LY_BITS.load(Ordering::Relaxed));
     let kind = RAW_HID_PAD_KIND.load(Ordering::Relaxed);
-    let active = mask != 0 || lt > 12 || rt > 12 || lx.abs() > 0.01 || ly.abs() > 0.01;
+    let active = mask != 0
+        || lt >= PAD_ACTIVITY_TRIGGER_U8
+        || rt >= PAD_ACTIVITY_TRIGGER_U8
+        || lx.abs() >= PAD_ACTIVITY_STICK_NORM
+        || ly.abs() >= PAD_ACTIVITY_STICK_NORM;
     Some(PadSample {
         mask,
         lt,
@@ -2034,7 +2086,15 @@ fn read_fresh_raw_hid_sample(now_ms: u64) -> Option<PadSample> {
 
 fn read_fresh_host_xinput_sample(now_ms: u64) -> Option<PadSample> {
     let last = HOST_XINPUT_LAST_MS.load(Ordering::Acquire);
-    if last == 0 || now_ms.saturating_sub(last) > HOST_XINPUT_STALE_MS {
+    if last == 0 {
+        return None;
+    }
+    if now_ms.saturating_sub(last) > HOST_XINPUT_STALE_MS {
+        HOST_XINPUT_BUTTONS.store(0, Ordering::Relaxed);
+        HOST_XINPUT_TRIGS.store(0, Ordering::Relaxed);
+        HOST_XINPUT_LX.store(0, Ordering::Relaxed);
+        HOST_XINPUT_LY.store(0, Ordering::Relaxed);
+        HOST_XINPUT_LAST_MS.store(0, Ordering::Release);
         return None;
     }
     let trigs = HOST_XINPUT_TRIGS.load(Ordering::Relaxed);
@@ -2265,10 +2325,10 @@ fn should_probe_xinput_slot(connected: bool, last_probe_ms: u64, now_ms: u64) ->
 fn xinput_has_activity(state: &XInputState) -> bool {
     let gp = &state.gamepad;
     gp.w_buttons != 0
-        || gp.b_left_trigger > 12
-        || gp.b_right_trigger > 12
-        || gp.s_thumb_lx.unsigned_abs() > 7849
-        || gp.s_thumb_ly.unsigned_abs() > 7849
+        || gp.b_left_trigger >= PAD_ACTIVITY_TRIGGER_U8
+        || gp.b_right_trigger >= PAD_ACTIVITY_TRIGGER_U8
+        || gp.s_thumb_lx.unsigned_abs() > PAD_ACTIVITY_STICK_I16
+        || gp.s_thumb_ly.unsigned_abs() > PAD_ACTIVITY_STICK_I16
 }
 
 fn poll_xinput_analog(focused: bool) {
@@ -2307,13 +2367,23 @@ fn poll_xinput_analog(focused: bool) {
                 } else {
                     XINPUT_CONNECTED[idx].store(false, Ordering::Relaxed);
                     XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
+                    // Clear any held-button latches belonging to this disconnected slot immediately!
+                    PAD_CAPTURE_XINPUT_HELD[idx].store(0, Ordering::Relaxed);
+                    MENU_NAV_CLOSE_XINPUT_HELD[idx].store(0, Ordering::Relaxed);
+                    maybe_clear_pad_capture_close_latch();
                 }
             }
         }
 
-        // Pass 2: Probe disconnected XInput ports at 1 Hz (1000 ms) only if no XInput slot is active.
-        if !direct_xinput.is_some_and(|s| s.active) {
-            for idx in 0..4usize {
+        // Pass 2: Stagger disconnected XInput probes (at most 1 slot every 250 ms = 1 Hz/slot)
+        // so KB+M / PlayStation-only users never hit a 4-slot back-to-back XInput driver stall!
+        let last_stagger = XINPUT_LAST_DISCONN_TICK_MS.load(Ordering::Relaxed);
+        if !direct_xinput.is_some_and(|s| s.active)
+            && (last_stagger == 0 || now_ms.saturating_sub(last_stagger) >= XINPUT_DISCONNECTED_STAGGER_MS)
+        {
+            let start = XINPUT_NEXT_DISCONN_SLOT.load(Ordering::Relaxed) & 3;
+            for step in 0..4usize {
+                let idx = (start + step) & 3;
                 if XINPUT_CONNECTED[idx].load(Ordering::Relaxed) {
                     continue;
                 }
@@ -2322,18 +2392,17 @@ fn poll_xinput_analog(focused: bool) {
                     continue;
                 }
                 XINPUT_LAST_PROBE_MS[idx].store(now_ms, Ordering::Relaxed);
+                XINPUT_LAST_DISCONN_TICK_MS.store(now_ms, Ordering::Relaxed);
+                XINPUT_NEXT_DISCONN_SLOT.store((idx + 1) & 3, Ordering::Relaxed);
                 // SAFETY: valid XInputGetState entrypoint & initialized `XInputState` buffer.
                 if unsafe { get_state(idx as u32, &mut state) } == 0 {
                     XINPUT_CONNECTED[idx].store(true, Ordering::Relaxed);
                     let s = pad_sample_from_xinput(&state, PAD_SRC_XINPUT);
-                    if s.active {
-                        direct_xinput = Some(s);
-                        break;
-                    }
-                    if direct_xinput.is_none() {
+                    if s.active || direct_xinput.is_none() {
                         direct_xinput = Some(s);
                     }
                 }
+                break;
             }
         }
     }
@@ -2383,6 +2452,17 @@ fn poll_xinput_analog(focused: bool) {
         BRIDGE.pad_lx_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         BRIDGE.pad_ly_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         if !HOST_FEEDS_GAMEPAD.load(Ordering::Relaxed) {
+            // Full hot-unplug / Bluetooth-disconnect cleanup: zero latches & repeat state so
+            // unplugging a controller mid-press can NEVER stick a button or phantom-scroll on reconnect!
+            PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
+            PAD_PREV_OPEN.store(false, Ordering::Relaxed);
+            LAST_ACTIVE_PAD_SRC.store(PAD_SRC_NONE, Ordering::Relaxed);
+            PAD_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
+            clear_menu_close_nav_latch();
+            clear_pad_capture_close_latch();
+            if let Ok(mut pt) = PAD_TIMER.try_lock() {
+                pt.reset_held();
+            }
             let _ = feed_gamepad_buttons_inner(0, false);
         }
     }
@@ -2409,11 +2489,33 @@ fn mouse_hover_should_dispatch(
     (cx - prev_cx).abs() >= 2 || (cy - prev_cy).abs() >= 2
 }
 
+/// Maps a client-area cursor coordinate `(pt_x, pt_y)` inside a window of client size `(cw, ch)`
+/// to Menyoo's `1920x1080` logical canvas. Safely rejects minimized / degenerate windows (`<= 0`)
+/// and out-of-bounds coordinates (including negative multi-monitor coordinates) while clamping
+/// high-DPI / ultrawide edge rounding strictly inside `0..CANVAS_W` × `0..CANVAS_H`.
+#[inline]
+fn map_client_point_to_canvas(pt_x: i32, pt_y: i32, cw: i32, ch: i32) -> Option<(i32, i32)> {
+    if cw <= 0 || ch <= 0 || pt_x < 0 || pt_y < 0 || pt_x >= cw || pt_y >= ch {
+        return None;
+    }
+    let cx = (((pt_x as f64) * (CANVAS_W as f64)) / (cw as f64)) as i32;
+    let cy = (((pt_y as f64) * (CANVAS_H as f64)) / (ch as f64)) as i32;
+    Some((
+        cx.clamp(0, CANVAS_W as i32 - 1),
+        cy.clamp(0, CANVAS_H as i32 - 1),
+    ))
+}
+
 /// Starts a lightweight 120 Hz keyboard poller so Menyoo responds instantaneously
 /// even if DirectX 12 is currently loading or running at low FPS.
+#[inline]
 fn ensure_input_thread() {
+    if INPUT_THREAD_STARTED.load(Ordering::Relaxed) {
+        return;
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        INPUT_THREAD_STARTED.store(true, Ordering::Release);
         let _ = std::thread::Builder::new()
             .name("menyoo-dx12-input".into())
             .spawn(|| {
@@ -2457,7 +2559,9 @@ fn poll_keyboard_now() {
         return;
     }
     if PENDING_FOCUS_RESET.swap(false, Ordering::AcqRel) {
-        reset_focus_input_state();
+        // `notify_focus_lost()` already cleared transient capture/close latches synchronously;
+        // do not wipe a newly armed latch 8 ms later if focus returned immediately!
+        reset_focus_input_state(false);
     }
     let now_ms = monotonic_ms();
     let wnd_reload = PENDING_WNDPROC_RELOAD.swap(false, Ordering::AcqRel);
@@ -2468,7 +2572,7 @@ fn poll_keyboard_now() {
     let fg_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != std::process::id() {
         if WAS_FOCUSED.swap(false, Ordering::AcqRel) {
-            reset_focus_input_state();
+            reset_focus_input_state(true);
         }
         if wnd_reload || wnd_open {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
@@ -2888,19 +2992,35 @@ fn poll_keyboard_now() {
         let right_click = rmb && !PREV_RMB.swap(rmb, Ordering::Relaxed);
         let wheel = PENDING_WHEEL.swap(0, Ordering::Relaxed);
 
+        // Prefer the registered DX12 swapchain HWND when valid so multi-monitor / mixed-DPI
+        // child or IME focus windows never skew client cursor coordinate mapping.
+        let target_hwnd = {
+            let sc_raw = SWAPCHAIN_HWND.load(Ordering::Acquire);
+            if sc_raw != 0 {
+                let sc_h = HWND(sc_raw as *mut std::ffi::c_void);
+                if unsafe { IsWindow(Some(sc_h)).as_bool() } {
+                    sc_h
+                } else {
+                    hwnd
+                }
+            } else {
+                hwnd
+            }
+        };
         let mut pt = POINT::default();
         let mut rc = RECT::default();
-        // SAFETY: querying cursor + client rect of our own foreground window.
+        // SAFETY: querying cursor + client rect of our own foreground / swapchain window.
         let ok = unsafe {
             GetCursorPos(&mut pt).is_ok()
-                && ScreenToClient(hwnd, &mut pt).as_bool()
-                && GetClientRect(hwnd, &mut rc).is_ok()
+                && ScreenToClient(target_hwnd, &mut pt).as_bool()
+                && GetClientRect(target_hwnd, &mut rc).is_ok()
         };
-        let cw = (rc.right - rc.left).max(1);
-        let ch = (rc.bottom - rc.top).max(1);
-        if ok && pt.x >= 0 && pt.y >= 0 && pt.x < cw && pt.y < ch {
-            let cx = ((pt.x as f32 / cw as f32) * CANVAS_W as f32) as i32;
-            let cy = ((pt.y as f32 / ch as f32) * CANVAS_H as f32) as i32;
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        if let Some((cx, cy)) = ok
+            .then(|| map_client_point_to_canvas(pt.x, pt.y, cw, ch))
+            .flatten()
+        {
             let prev_cx = PREV_MOUSE_CX.load(Ordering::Relaxed);
             let prev_cy = PREV_MOUSE_CY.load(Ordering::Relaxed);
             if prev_cx == i32::MIN || prev_cy == i32::MIN {
@@ -2917,6 +3037,8 @@ fn poll_keyboard_now() {
         }
     } else {
         PENDING_WHEEL.store(0, Ordering::Relaxed);
+        PREV_LMB.store(false, Ordering::Relaxed);
+        PREV_RMB.store(false, Ordering::Relaxed);
         PREV_MOUSE_CX.store(i32::MIN, Ordering::Relaxed);
         PREV_MOUSE_CY.store(i32::MIN, Ordering::Relaxed);
     }
@@ -3144,7 +3266,11 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
                 .store(buttons & !PAD_CAPTURE_BUTTONS_MASK, Ordering::Relaxed);
         }
     }
-    BRIDGE.menu_open.load(Ordering::Relaxed)
+    let menu_now_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    if !menu_now_open && !was_open_before {
+        sync_menu_close_nav_latch_release(if pad_connected { buttons } else { 0 });
+    }
+    menu_now_open
         || full_keyboard_capture_active()
         || nav_suppress != 0
 }
@@ -3292,6 +3418,30 @@ fn clear_menu_close_nav_latch() {
     MENU_NAV_CLOSE_SDL_HELD.store(0, Ordering::Relaxed);
     for slot in &MENU_NAV_CLOSE_XINPUT_HELD {
         slot.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Immediately clears any post-close latched nav bits whose physical buttons have been released.
+#[inline]
+fn sync_menu_close_nav_latch_release(bridge_buttons: u32) {
+    if MENU_NAV_CLOSE_MAX_MS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut still_sdl = 0u32;
+    let mut still_x = 0u16;
+    if (bridge_buttons & 0x0004) != 0 { still_sdl |= 1 << 0; still_x |= 0x1000; }
+    if (bridge_buttons & 0x0008) != 0 { still_sdl |= 1 << 1; still_x |= 0x2000; }
+    if (bridge_buttons & 0x0040) != 0 { still_sdl |= 1 << 11; still_x |= 0x0001; }
+    if (bridge_buttons & 0x0080) != 0 { still_sdl |= 1 << 12; still_x |= 0x0002; }
+    if (bridge_buttons & 0x0100) != 0 { still_sdl |= 1 << 13; still_x |= 0x0004; }
+    if (bridge_buttons & 0x0200) != 0 { still_sdl |= 1 << 14; still_x |= 0x0008; }
+    let rem_sdl = MENU_NAV_CLOSE_SDL_HELD.fetch_and(still_sdl, Ordering::Relaxed) & still_sdl;
+    let mut rem_x = 0u16;
+    for slot in &MENU_NAV_CLOSE_XINPUT_HELD {
+        rem_x |= slot.fetch_and(still_x, Ordering::Relaxed) & still_x;
+    }
+    if rem_sdl == 0 && rem_x == 0 {
+        MENU_NAV_CLOSE_MAX_MS.store(0, Ordering::Release);
     }
 }
 
@@ -3524,9 +3674,22 @@ pub fn blocks_game_dpad() -> bool {
     if !enabled() {
         return false;
     }
-    BRIDGE.menu_open.load(Ordering::Relaxed)
+    if BRIDGE.menu_open.load(Ordering::Relaxed)
         || PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed)
         || blocks_game_pad_capture()
+    {
+        return true;
+    }
+    // Keep D-Pad suppressed across menu-close on Joystick-Hat / HID hosts until physically released!
+    let close_max = MENU_NAV_CLOSE_MAX_MS.load(Ordering::Acquire);
+    if close_max != 0 {
+        if monotonic_ms() >= close_max {
+            clear_menu_close_nav_latch();
+        } else if (MENU_NAV_CLOSE_SDL_HELD.load(Ordering::Relaxed) & (0xF << 11)) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `true` when `WM_CHAR` / `WM_SYSCHAR` should be swallowed from the host game:
@@ -3648,32 +3811,52 @@ pub fn set_aim_held(held: bool) {
 }
 
 /// Lock-free Vision Hax / Color Grading parameters for `over::record_postfx`.
-/// Returns `None` when stock (zero GPU pass overhead!).
+/// Returns `None` when stock with ZERO syscalls (never calls `Instant::now()` / QPC while stock!).
+#[inline]
 pub fn live_postfx_params() -> Option<PostFxParams> {
     if !enabled() {
         return None;
     }
-    let params = PostFxParams {
-        mode: BRIDGE.vision_preset.load(Ordering::Relaxed) as u32,
+    let mode = BRIDGE.vision_preset.load(Ordering::Relaxed) as u32;
+    let exposure_bits = BRIDGE.postfx_exposure_bits.load(Ordering::Relaxed);
+    let contrast_bits = BRIDGE.postfx_contrast_bits.load(Ordering::Relaxed);
+    let saturation_bits = BRIDGE.postfx_saturation_bits.load(Ordering::Relaxed);
+    // Ultra-fast integer short-circuit: skips `Instant::now()` / QPC & float math on 100% of stock frames!
+    if mode == 0
+        && exposure_bits == 0
+        && contrast_bits == 1.0f32.to_bits()
+        && saturation_bits == 1.0f32.to_bits()
+    {
+        return None;
+    }
+    let mut params = PostFxParams {
+        mode,
         strength: f32::from_bits(BRIDGE.vision_strength_bits.load(Ordering::Relaxed)),
-        exposure: f32::from_bits(BRIDGE.postfx_exposure_bits.load(Ordering::Relaxed)),
-        contrast: f32::from_bits(BRIDGE.postfx_contrast_bits.load(Ordering::Relaxed)),
-        saturation: f32::from_bits(BRIDGE.postfx_saturation_bits.load(Ordering::Relaxed)),
-        time_sec: START_INSTANT
-            .get_or_init(Instant::now)
-            .elapsed()
-            .as_secs_f32(),
+        exposure: f32::from_bits(exposure_bits),
+        contrast: f32::from_bits(contrast_bits),
+        saturation: f32::from_bits(saturation_bits),
+        time_sec: 0.0,
         _pad0: 0.0,
         _pad1: 0.0,
     };
-    params.is_active().then_some(params)
+    if !params.is_active() {
+        return None;
+    }
+    params.time_sec = START_INSTANT
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs_f32();
+    Some(params)
 }
 
 /// Advances Menyoo's presented-frame counter once per swapchain Present (even when closed).
+#[inline]
 pub fn note_present_frame() {
     if enabled() {
         ensure_input_thread();
-        HOST_NOTES_PRESENT.store(true, Ordering::Relaxed);
+        if !HOST_NOTES_PRESENT.load(Ordering::Relaxed) {
+            HOST_NOTES_PRESENT.store(true, Ordering::Relaxed);
+        }
         BRIDGE.frame_count.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -3750,11 +3933,15 @@ pub fn record_present_overlay(
     // Re-rasterize on dirty flag, live SDK v2 plugin 2D draws, or P2P Co-Op 3D nametags
     // (throttled to ~30 Hz), or immediately if the GPU surface was just created / recreated
     // or external HUD elements just turned off and need a transparent clear frame.
+    // Check the 30 Hz cadence BEFORE calling `coop::nametags_need_redraw()` so a `< 32 ms`
+    // throttled frame never destructively consumes `COOP_NAMETAGS_DIRTY`!
     let need_gpu_upload = gpu::surface_needs_upload(device);
     let should_render = need_gpu_upload
         || need_ext_clear
-        || ((rt.state.dirty || plugins::has_plugin_draw_cmds() || coop::nametags_need_redraw())
-            && now.duration_since(rt.last_render) >= Duration::from_millis(32));
+        || (now.duration_since(rt.last_render) >= Duration::from_millis(32)
+            && (rt.state.dirty
+                || plugins::has_plugin_draw_cmds()
+                || coop::nametags_need_redraw()));
     if should_render {
         rt.state.dirty = false;
         rt.last_render = now;
@@ -4186,6 +4373,11 @@ mod tests {
     fn blocks_game_vk_arrows_open_key_and_text_prompt_isolation() {
         let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         PREVIEW_FORCED.store(true, Ordering::Release);
+        let prev_block_all = block_all_game_input_while_open();
+        assert!(
+            config::MenyooConfig::default().block_all_game_input_while_open,
+            "Block ALL Game Input While Menu Open must default ON out of the box"
+        );
         clear_capture_close_latch();
         BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
         BRIDGE.open_vk.store(0x76, Ordering::Relaxed); // VK_F7
@@ -4207,8 +4399,19 @@ mod tests {
         assert!(!blocks_game_char());
         assert!(!blocks_game_dpad());
 
-        // 2. Menu OPEN (normal navigation): ONLY Arrow Keys (0x25..=0x28) + open_vk are blocked!
+        // 2a. Default-ON mode (`block_all_game_input_while_open = true`) while OPEN:
+        //     ALL keyboard keys, mouse buttons, WM_CHAR, and analog/mouse are blocked for the game!
+        set_block_all_game_input_while_open(true);
         with_state_mut(|s| s.open_menu());
+        assert!(blocks_game_all_analog_and_mouse());
+        for vk in [0x01u32, 0x02, 0x25, 0x26, 0x27, 0x28, 0x57, 0x41, 0x53, 0x44, 0x0D, 0x1B, 0x76] {
+            assert!(blocks_game_vk(vk), "expected vk {vk:#x} blocked in default-ON mode while open");
+        }
+        assert!(blocks_game_char());
+        assert!(blocks_game_dpad());
+
+        // 2b. Optional OFF mode (`block_all_game_input_while_open = false`): ONLY Arrow Keys (0x25..=0x28) + open_vk are blocked!
+        set_block_all_game_input_while_open(false);
         for vk in [0x25u32, 0x26, 0x27, 0x28, 0x76] {
             assert!(blocks_game_vk(vk), "expected arrow/open vk {vk:#x} blocked while open");
             assert!(blocks_key(vk), "blocks_key must match blocks_game_vk for {vk:#x}");
@@ -4270,6 +4473,7 @@ mod tests {
         assert!(blocks_game_char());
 
         // Cleanup global state for subsequent tests.
+        set_block_all_game_input_while_open(prev_block_all);
         BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
         clear_capture_close_latch();
         with_state_mut(|s| s.close_menu());
@@ -4279,6 +4483,8 @@ mod tests {
     fn controller_suppressed_during_text_prompt_and_rebind_with_release_latch() {
         let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         PREVIEW_FORCED.store(true, Ordering::Release);
+        let prev_block_all = block_all_game_input_while_open();
+        set_block_all_game_input_while_open(false);
         clear_capture_close_latch();
         BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
         PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
@@ -4400,6 +4606,7 @@ mod tests {
         assert!(!blocks_game_pad_capture());
 
         // Cleanup: close menu and confirm closed mode passes everything through.
+        set_block_all_game_input_while_open(prev_block_all);
         clear_capture_close_latch();
         with_state_mut(|s| s.close_menu());
         clear_menu_close_nav_latch();
@@ -4687,6 +4894,8 @@ mod tests {
     fn xinput_blocks_dpad_and_ab_while_open_with_clean_close_release_latch() {
         let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        let prev_block_all = block_all_game_input_while_open();
+        set_block_all_game_input_while_open(false);
         clear_menu_close_nav_latch();
         clear_pad_capture_close_latch();
 
@@ -4735,6 +4944,7 @@ mod tests {
         let _ = feed_gamepad_buttons(0x800 | 0x100, true);
         let _ = feed_gamepad_buttons(0, true);
         clear_menu_close_nav_latch();
+        set_block_all_game_input_while_open(prev_block_all);
         PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
     }
 
@@ -4937,6 +5147,8 @@ mod tests {
     fn ctrl_f_global_menu_search_blocks_f_only_with_ctrl_when_open() {
         let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        let prev_block_all = block_all_game_input_while_open();
+        set_block_all_game_input_while_open(false);
         clear_capture_close_latch();
         BRIDGE.awaiting_rebind.store(false, Ordering::Relaxed);
 
@@ -4951,12 +5163,19 @@ mod tests {
         assert!(!blocks_game_sdl_scancode_with_ctrl(9, false));
         assert!(!blocks_game_sdl_scancode_with_ctrl(9, true));
 
-        // 2. Menu OPEN: plain `F` passes through to the game, while `Ctrl+F` blocks `F` (VK & SDL)!
+        // 2. Menu OPEN (OFF mode): plain `F` passes through to the game, while `Ctrl+F` blocks `F` (VK & SDL)!
         with_state_mut(|s| s.open_menu());
-        assert!(!blocks_game_vk_with_ctrl(0x46, false), "plain F must pass through while open");
+        assert!(!blocks_game_vk_with_ctrl(0x46, false), "plain F must pass through while open in OFF mode");
         assert!(blocks_game_vk_with_ctrl(0x46, true), "Ctrl+F must block F from reaching game");
-        assert!(!blocks_game_sdl_scancode_with_ctrl(9, false), "plain SDL F must pass through");
+        assert!(!blocks_game_sdl_scancode_with_ctrl(9, false), "plain SDL F must pass through in OFF mode");
         assert!(blocks_game_sdl_scancode_with_ctrl(9, true), "Ctrl+F must block SDL F");
+
+        // 2b. Default-ON mode: both plain `F` and `Ctrl+F` are blocked from reaching game while open!
+        set_block_all_game_input_while_open(true);
+        assert!(blocks_game_vk_with_ctrl(0x46, false));
+        assert!(blocks_game_vk_with_ctrl(0x46, true));
+        assert!(blocks_game_sdl_scancode_with_ctrl(9, false));
+        assert!(blocks_game_sdl_scancode_with_ctrl(9, true));
 
         // 3. Triggering Global Menu Search opens `TextPromptKind::GlobalMenuSearch` & captures input.
         with_state_mut(|s| s.trigger_global_menu_search());
@@ -4974,6 +5193,7 @@ mod tests {
             s.close_menu();
         });
         clear_capture_close_latch();
+        set_block_all_game_input_while_open(prev_block_all);
         PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
     }
 
@@ -4982,6 +5202,10 @@ mod tests {
         let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
         let prev_block_all = block_all_game_input_while_open();
+        assert!(
+            config::MenyooConfig::default().block_all_game_input_while_open,
+            "Block ALL Game Input While Menu Open must default ON out of the box"
+        );
         clear_capture_close_latch();
         clear_menu_close_nav_latch();
 
@@ -4991,7 +5215,7 @@ mod tests {
             s.open_menu();
         });
 
-        // 1. Default OFF: driving/gameplay keys, mouse buttons, and X/Y/LB/RB/sticks stay untouched!
+        // 1. Optional OFF mode: driving/gameplay keys, mouse buttons, and X/Y/LB/RB/sticks stay untouched!
         set_block_all_game_input_while_open(false);
         assert!(!blocks_game_all_analog_and_mouse());
         for vk in [0x01u32, 0x02, 0x57, 0x41, 0x53, 0x44, 0x20, 0x1B] {
@@ -5002,7 +5226,7 @@ mod tests {
         assert!(!blocks_game_sdl_gamepad_button(2)); // X/Square
         assert_eq!(xinput_suppressed_buttons_mask_for(0, 0xFFFF), XINPUT_MENU_NAV_MASK);
 
-        // 2. Enabled ON while open: ALL keyboard keys, mouse buttons, WM_CHAR, SDL scancodes,
+        // 2. Default ON mode while open: ALL keyboard keys, mouse buttons, WM_CHAR, SDL scancodes,
         //    ALL SDL gamepad buttons (0..=14), and ALL XInput buttons (0xFFFF) are blocked!
         set_block_all_game_input_while_open(true);
         assert!(blocks_game_all_analog_and_mouse());
@@ -5165,7 +5389,7 @@ mod tests {
 
         notify_focus_lost();
         assert!(PENDING_FOCUS_RESET.swap(false, Ordering::AcqRel));
-        reset_focus_input_state();
+        reset_focus_input_state(false);
 
         assert_eq!(PENDING_WHEEL.load(Ordering::Relaxed), 0);
         assert!(!PAD_TOGGLE_CHORD_ACTIVE.load(Ordering::Relaxed));
@@ -5181,6 +5405,89 @@ mod tests {
         // Cleanup
         with_state_mut(|s| s.close_menu());
         let _ = feed_gamepad_buttons_inner(0, true);
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn v314_present_hotpath_stick_drift_hotplug_and_dpi_mouse_mapping() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+
+        // 1. Stock `live_postfx_params()` returns `None` cleanly via fast integer path,
+        //    and returns live params immediately once a Vision Hax preset is selected.
+        BRIDGE.vision_preset.store(0, Ordering::Relaxed);
+        BRIDGE.postfx_exposure_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        BRIDGE.postfx_contrast_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
+        BRIDGE.postfx_saturation_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
+        assert!(live_postfx_params().is_none());
+        BRIDGE.vision_preset.store(1, Ordering::Relaxed);
+        BRIDGE.vision_strength_bits.store(0.8f32.to_bits(), Ordering::Relaxed);
+        assert!(live_postfx_params().is_some());
+        BRIDGE.vision_preset.store(0, Ordering::Relaxed);
+        assert!(live_postfx_params().is_none());
+
+        // 2. Strict >= 0.50 / 16384 analog stick drift & trigger arbitration thresholds across
+        //    XInput, WinMM, and RawHID so mild stick drift NEVER hijacks controller focus!
+        let mut x_drift = XInputState::default();
+        x_drift.gamepad.s_thumb_lx = 16_384; // exactly 50% -> still ignored for arbitration!
+        x_drift.gamepad.s_thumb_ly = -14_000;
+        x_drift.gamepad.b_left_trigger = 40;
+        assert!(!xinput_has_activity(&x_drift));
+        x_drift.gamepad.s_thumb_lx = 16_385;
+        assert!(xinput_has_activity(&x_drift));
+
+        let mut j_drift = JoyInfoEx::default();
+        j_drift.dw_xpos = 32767 + 16_384;
+        j_drift.dw_ypos = 32767 - 15_000;
+        assert!(!joy_has_activity(&j_drift, true));
+        j_drift.dw_xpos = 32767 + 16_500;
+        assert!(joy_has_activity(&j_drift, true));
+
+        // RawHID mild drift (0.49) stays inactive; >= 0.50 activates cleanly; mild drift
+        // on idle Xbox cannot steal arbitration from sticky PlayStation DualSense!
+        note_raw_hid_gamepad(0, 30, 30, 0.49, -0.45, PAD_KIND_PLAYSTATION);
+        let rh_idle = read_fresh_raw_hid_sample(monotonic_ms()).expect("fresh raw hid");
+        assert!(!rh_idle.active, "RawHID stick < 0.50 and trigger < 48 must stay idle");
+        note_raw_hid_gamepad(0, 0, 0, 0.51, 0.0, PAD_KIND_PLAYSTATION);
+        let rh_act = read_fresh_raw_hid_sample(monotonic_ms()).expect("fresh raw hid");
+        assert!(rh_act.active);
+
+        // 3. Stale snooped SDL / RawHID / Host-XInput buffers actively zero their button masks
+        //    on BT/USB unplug timeout so stale held buttons can NEVER resurrect later!
+        note_host_sdl_gamepad_button(11, true);
+        note_raw_hid_gamepad(0x0040, 200, 0, 0.8, 0.0, PAD_KIND_PLAYSTATION);
+        note_host_xinput_gamepad(0x0001, 200, 0, 25000, 0);
+        let future = monotonic_ms().saturating_add(2000);
+        assert!(read_fresh_host_sdl_sample(future).is_none());
+        assert!(read_fresh_raw_hid_sample(future).is_none());
+        assert!(read_fresh_host_xinput_sample(future).is_none());
+        assert_eq!(HOST_SDL_BUTTONS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_SDL_RAW_MASK.load(Ordering::Relaxed), 0);
+        assert_eq!(RAW_HID_PAD_MASK.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_XINPUT_BUTTONS.load(Ordering::Relaxed), 0);
+
+        // 4. Multi-monitor / mixed-DPI / ultrawide / minimized mouse coordinate mapping!
+        assert_eq!(map_client_point_to_canvas(0, 0, 0, 0), None);
+        assert_eq!(map_client_point_to_canvas(-10, 50, 1920, 1080), None);
+        assert_eq!(map_client_point_to_canvas(1920, 500, 1920, 1080), None);
+        assert_eq!(map_client_point_to_canvas(960, 540, 1920, 1080), Some((960, 540)));
+        assert_eq!(map_client_point_to_canvas(1920, 1080, 3840, 2160), Some((960, 540)));
+        assert_eq!(map_client_point_to_canvas(1720, 720, 3440, 1440), Some((960, 540)));
+        assert_eq!(map_client_point_to_canvas(2560, 720, 5120, 1440), Some((960, 540)));
+        assert_eq!(
+            map_client_point_to_canvas(3839, 2159, 3840, 2160),
+            Some((CANVAS_W as i32 - 1, CANVAS_H as i32 - 1))
+        );
+
+        // 5. Post-close D-Pad release latch protects Joystick-Hat / RawHID hosts from trailing
+        //    phone-bleed if D-Pad Up is held across close, then clears immediately upon release!
+        with_state_mut(|s| s.close_menu());
+        arm_menu_close_nav_latch(0x0040); // D-Pad Up held when menu closes
+        assert!(blocks_game_dpad(), "blocks_game_dpad must stay latched until D-Pad Up releases");
+        note_raw_hid_gamepad(0, 0, 0, 0.0, 0.0, PAD_KIND_PLAYSTATION); // Physical release
+        assert!(!blocks_game_dpad(), "releasing D-Pad Up on RawHID must clear close latch immediately");
+        RAW_HID_PAD_LAST_MS.store(0, Ordering::Release);
+
         PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
     }
 }
