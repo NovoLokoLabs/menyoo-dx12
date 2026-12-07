@@ -37594,14 +37594,14 @@ fn collect_local_ped_inventories(base: u64, rvas: &RvaTable) -> Vec<u64> {
 /// Scans an inventory SwissTable (`groups` groups at `table`, stride `0x190`, 16 ctrl bytes where
 /// `(ctrl & 0x80) == 0` is occupied, slot `g + 0x10 + s*0x18` -> `(guid_lo, guid_hi, item_ptr)`)
 /// for the real 16-byte `[guid_lo, guid_hi]` matching `*(u32*)(*(u64*)(item_ptr + def_off) + hash_off) == item_hash32`.
-fn find_inventory_item_guid_in_table(
+fn find_inventory_item_record_in_table(
     reader: &mut trainer::FastSafeReader,
     groups: u32,
     table: u64,
     item_hash32: u32,
     def_off: u64,
     hash_off: u64,
-) -> Option<[u64; 2]> {
+) -> Option<([u64; 2],u64)> {
     if groups == 0 || groups > 4096 || table <= 0x10000 || item_hash32 == 0 || def_off == 0 {
         return None;
     }
@@ -37635,7 +37635,7 @@ fn find_inventory_item_guid_in_table(
                 continue;
             };
             if def_hash == item_hash32 {
-                return Some([guid_lo, guid_hi]);
+                return Some(([guid_lo, guid_hi],item_ptr));
             }
         }
     }
@@ -37644,7 +37644,7 @@ fn find_inventory_item_guid_in_table(
 
 /// Locates the real 16-byte `[guid_lo, guid_hi]` for `item_hash32` inside `inv`'s SwissTable
 /// (checking both `[inv + 0x10] -> (+0x60/+0x68)` and direct `[inv + 0x10/+0x18]` layouts).
-fn find_inventory_item_guid(rvas: &RvaTable, inv: u64, item_hash32: u32) -> Option<[u64; 2]> {
+fn find_inventory_item_record(rvas: &RvaTable, inv: u64, item_hash32: u32) -> Option<([u64; 2],u64)> {
     if inv <= 0x10000 || item_hash32 == 0 || rvas.inv_item_def_off == 0 {
         return None;
     }
@@ -37656,7 +37656,7 @@ fn find_inventory_item_guid(rvas: &RvaTable, inv: u64, item_hash32: u32) -> Opti
             reader.read::<u32>((inner + 0x60) as usize),
             reader.read::<u64>((inner + 0x68) as usize),
         )
-        && let Some(guid) = find_inventory_item_guid_in_table(
+        && let Some(guid) = find_inventory_item_record_in_table(
             &mut reader,
             groups,
             table,
@@ -37671,7 +37671,7 @@ fn find_inventory_item_guid(rvas: &RvaTable, inv: u64, item_hash32: u32) -> Opti
     if let (Some(groups), Some(table)) = (
         reader.read::<u32>((inv + 0x10) as usize),
         reader.read::<u64>((inv + 0x18) as usize),
-    ) && let Some(guid) = find_inventory_item_guid_in_table(
+    ) && let Some(guid) = find_inventory_item_record_in_table(
         &mut reader,
         groups,
         table,
@@ -37682,6 +37682,13 @@ fn find_inventory_item_guid(rvas: &RvaTable, inv: u64, item_hash32: u32) -> Opti
         return Some(guid);
     }
     None
+}
+
+fn find_inventory_item_guid_in_table(reader:&mut trainer::FastSafeReader,groups:u32,table:u64,hash:u32,def_off:u64,hash_off:u64)->Option<[u64;2]> {
+    find_inventory_item_record_in_table(reader,groups,table,hash,def_off,hash_off).map(|(guid,_)|guid)
+}
+fn find_inventory_item_guid(rvas:&RvaTable,inv:u64,hash:u32)->Option<[u64;2]> {
+    find_inventory_item_record(rvas,inv,hash).map(|(guid,_)|guid)
 }
 
 /// Atomically removes one or more non-zero MetaPed categories from a live `CPed*` (with rebuild
@@ -42101,6 +42108,8 @@ struct CarriedLoadout {
     waiting: Option<(u32, bool, u64)>,
     attachment_next: usize,
     attachment_deadline: u64,
+    removing_guid: Option<[u64;2]>,
+    removal_requests: u16,
 }
 static LOADOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CARRIED_LOADOUT: Mutex<Option<CarriedLoadout>> = Mutex::new(None);
@@ -42145,6 +42154,8 @@ pub fn start_weapon_loadout(plan: crate::loadouts::Plan) -> bool {
             waiting: None,
             attachment_next: 0,
             attachment_deadline: 0,
+            removing_guid: None,
+            removal_requests: 0,
         });
         LOADOUT_ACTIVE.store(true, Ordering::Release);
         set_loadout_status("Preparing carried weapon slots...".into());
@@ -42179,6 +42190,7 @@ fn loadout_owned_weapon(base:u64,rvas:&RvaTable,inv:u64,hash:u32)->Option<u64>{
     loadout_owned_item(base,rvas,inv,hash,true)
 }
 fn loadout_owned_item(base:u64,rvas:&RvaTable,inv:u64,hash:u32,carried_only:bool)->Option<u64>{
+    if !carried_only {return find_inventory_item_record(rvas,inv,hash).map(|(_,item)|item);}
     let find:extern "system" fn(u64,*const u32,*mut i32,*mut i32)->u64=unsafe {std::mem::transmute((base+rvas.fn_inv_find_item_by_def) as usize)};
     // Match the game's own FindWeapon helper at 0x01AEEA70: location 1, mode -1.
     // Location -1 also finds weapons outside carried slots, which remain after removal.
@@ -42186,24 +42198,16 @@ fn loadout_owned_item(base:u64,rvas:&RvaTable,inv:u64,hash:u32,carried_only:bool
     let item=find(inv+0x190,&hash,&mut slot,&mut mode);
     (item>0x10000).then_some(item)
 }
-// Same script-native entry point and context ABI used by native-trainer/gameplay.cpp.
-// The lower-level inventory helper does not implement RemoveWeaponFromPed semantics.
-const LOADOUT_REMOVE_NATIVE_RVA: u64 = 78_169_200;
-fn loadout_remove_available(base: u64) -> bool {
-    trainer::safe_read::<[u8; 20]>((base + LOADOUT_REMOVE_NATIVE_RVA) as usize)
-        == Some([0x56,0x48,0x83,0xEC,0x30,0x83,0x79,0x10,0x00,0x48,0x89,0xCE,0x78,0x51,0x48,0x8D,0x0D,0x5B,0x80,0x04])
+// Target actual inventory records, including weapons outside carried slots.
+fn loadout_remove_available(base:u64,rvas:&RvaTable)->bool {
+    rvas.fn_inv_remove_weapon_item!=0 && trainer::safe_read::<[u8;16]>((base+rvas.fn_inv_remove_weapon_item) as usize)
+        ==Some([0x56,0x57,0x55,0x53,0x48,0x83,0xec,0x28,0x49,0x8b,0x00,0x48,0x89,0xd6,0x48,0x89])
 }
-fn loadout_remove_weapon(base: u64, rvas: &RvaTable, ped: u64, hash: u32) -> bool {
-    if !loadout_remove_available(base) { return false; }
-    let Some(handle) = get_entity_script_handle(base, rvas, ped) else { return false; };
-    #[repr(C)]
-    struct Context { args: *const u64, result: *mut u64, arg_count: u32, result_count: u32 }
-    let args = [handle.0[0], handle.0[1], u64::from(hash)];
-    let mut result = [0u64; 8];
-    let mut context = Context { args: args.as_ptr(), result: result.as_mut_ptr(), arg_count: 3, result_count: 0 };
-    let remove: extern "system" fn(*mut Context) = unsafe { std::mem::transmute((base + LOADOUT_REMOVE_NATIVE_RVA) as usize) };
-    remove(&mut context);
-    true
+fn loadout_remove_record(base:u64,rvas:&RvaTable,inv:u64,item:u64)->u32 {
+    if !loadout_remove_available(base,rvas) {return 0;}
+    let remove:extern "system" fn(u64,*mut u32,u64,u32)=unsafe {std::mem::transmute((base+rvas.fn_inv_remove_weapon_item) as usize)};
+    let reason=if rvas.remove_weapon_reason!=0 {rvas.remove_weapon_reason}else{rvas.give_loadout_reason};
+    let mut tx=0;remove(inv+0x190,&mut tx,item,reason);tx
 }
 fn advance_carried_loadout(
     base: u64,
@@ -42223,7 +42227,7 @@ fn advance_carried_loadout(
         return Err("Stopped: character changed.".into());
     }
     if rvas.fn_inv_add_weapon == 0
-        || !loadout_remove_available(base) || !loadout_query_available(base,rvas)
+        || !loadout_remove_available(base,rvas) || !loadout_query_available(base,rvas)
         || rvas.inv_item_def_off == 0
     {
         return Err("Stopped: required inventory functions are unavailable.".into());
@@ -42240,10 +42244,13 @@ fn advance_carried_loadout(
     }
     let now = mono_now_ms();
     if let Some((hash, removing, deadline)) = job.waiting {
-        // RemoveWeaponFromPed queues a physical drop; its inventory record can remain.
-        // The previous trainer advanced after dispatch rather than waiting for record deletion.
         if removing {
-            if now < deadline { return Ok(()); }
+            let still_present=find_inventory_item_record(rvas,inv,hash).is_some_and(|(guid,_)|Some(guid)==job.removing_guid);
+            if still_present {
+                if now>=deadline {return Err(format!("Stopped: inventory removal of 0x{hash:08X} did not complete."));}
+                return Ok(());
+            }
+            job.removing_guid=None;
         } else if loadout_owned_item(base,rvas,inv,hash,!job.plan.keeps_item(hash)).is_none() {
             if now >= deadline {
                 return Err(format!(
@@ -42261,16 +42268,16 @@ fn advance_carried_loadout(
         }
         job.waiting = None;
     }
-    // Only firearm slots are replaceable. Retained equipment, explosives and all melee stay.
-    if let Some(&hash) = job.plan.clear.get(job.clear_next) {
-        job.clear_next += 1;
-        if loadout_owned_weapon(base,rvas,inv,hash).is_some() {
-            set_loadout_status(format!("Clearing weapon 0x{hash:08X} from carried slots..."));
-            if !loadout_remove_weapon(base, rvas, ped, hash) {
-                return Err(format!("Stopped: could not free weapon slot 0x{hash:08X}."));
-            }
-            job.waiting = Some((hash, true, now.saturating_add(250)));
-        }
+    // Remove only the plan's canonical firearm identities; never broad weapon categories.
+    if let Some(&hash)=job.plan.clear.get(job.clear_next) {
+        if let Some((guid,item))=find_inventory_item_record(rvas,inv,hash) {
+            if job.removal_requests>=128 {return Err("Stopped: firearm removal request limit reached.".into());}
+            let tx=loadout_remove_record(base,rvas,inv,item);
+            if tx==0 {return Err(format!("Stopped: inventory refused removal of firearm 0x{hash:08X}."));}
+            job.removal_requests+=1;job.removing_guid=Some(guid);
+            job.waiting=Some((hash,true,now.saturating_add(3000)));
+            set_loadout_status(format!("Removing inventory firearm 0x{hash:08X}; transaction {tx}..."));
+        } else {job.clear_next+=1;}
         return Ok(());
     }
     if job.next == 0 {
@@ -42452,10 +42459,22 @@ mod retained_inventory_query_tests {
         if location==-1 {0x20000}else{0}
     }
     #[test]
-    fn retained_items_are_found_outside_firearm_slots() {
+    fn retained_items_are_found_in_inventory_even_without_a_carried_slot() {
         let mut r=RvaTable::default();r.fn_inv_find_item_by_def=find as *const () as u64;
-        assert_eq!(loadout_owned_item(0,&r,0x10000,0x8d6185fc,false),Some(0x20000));
-        assert_eq!(LOCATION.load(Ordering::Relaxed),-1);
+        let mut definition=[0u32;8];definition[2]=0x8d6185fc;
+        let mut item=[0u64;12];item[7]=definition.as_ptr() as u64;item[10]=u64::from(u32::MAX);
+        let mut group=[0x80u8;0x190];group[0]=0;
+        group[0x10..0x18].copy_from_slice(&1u64.to_le_bytes());
+        group[0x18..0x20].copy_from_slice(&2u64.to_le_bytes());
+        group[0x20..0x28].copy_from_slice(&(item.as_ptr() as u64).to_le_bytes());
+        let mut inner=[0u64;16];inner[12]=1;inner[13]=group.as_ptr() as u64;
+        let mut inventory=[0u64;4];inventory[2]=inner.as_ptr() as u64;
+        r.inv_item_def_off=0x38;r.inv_def_hash_off=8;
+        let inv=inventory.as_ptr() as u64;
+        assert_eq!(loadout_owned_item(0,&r,inv,0x8d6185fc,false),Some(item.as_ptr() as u64));
+        assert_eq!(find_inventory_item_record(&r,inv,0x8d6185fc),Some(([1,2],item.as_ptr() as u64)));
+        assert_eq!(loadout_owned_weapon(0,&r,inv,0x8d6185fc),None);
+        assert_eq!(LOCATION.load(Ordering::Relaxed),1);
         assert_eq!(loadout_owned_weapon(0,&r,0x10000,0x29eb8ae0),None);
         assert_eq!(LOCATION.load(Ordering::Relaxed),1);
     }
