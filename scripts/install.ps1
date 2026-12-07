@@ -4,7 +4,7 @@
 .DESCRIPTION
     Builds `dxgi.dll` and `menyoo-preview.exe`, stages `menyooStuff/` (config, 32 studio preview
     PNGs, Fonts, Sounds, saves, and `rvas.example.json`), and installs drop-in `dxgi.dll` into
-    any DirectX 12 game or runner folder — or launches the standalone desktop preview window.
+    any DirectX 12 game or runner folder -- or launches the standalone desktop preview window.
 .EXAMPLE
     .\scripts\install.ps1 -Interactive
 .EXAMPLE
@@ -195,10 +195,16 @@ function Resolve-Binaries {
 }
 
 function Ensure-Built {
+    param([switch]$RequirePreview)
     $bins = Resolve-Binaries
-    if ($bins.Dll -and $bins.Exe) {
-        if ($bins.Dll -eq "$RepoRoot\dxgi.dll") {
+    if (-not $RequirePreview) {
+        if ($bins.Dll -and ($bins.Dll -eq "$RepoRoot\dxgi.dll")) {
             Write-Host "[Ready] Using prebuilt Release dxgi.dll (no Rust required)." -ForegroundColor Green
+            return $bins
+        }
+    } else {
+        if ($bins.Exe -and ($bins.Exe -eq "$RepoRoot\menyoo-preview.exe")) {
+            Write-Host "[Ready] Using prebuilt menyoo-preview.exe (no Rust required)." -ForegroundColor Green
             return $bins
         }
     }
@@ -207,7 +213,28 @@ function Ensure-Built {
         return $bins
     }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw "No prebuilt dxgi.dll found and Rust/Cargo is not installed. Download the prebuilt Release .zip from GitHub Releases, or install Rust 1.88+ from https://rustup.rs/."
+        if ($RequirePreview) {
+            if ($bins.Exe) {
+                Write-Host "[Ready] Using existing menyoo-preview.exe (no Rust required)." -ForegroundColor Green
+                return $bins
+            }
+            Write-Host ""
+            Write-Host "  [Info] Standalone Desktop Preview (menyoo-preview.exe) is not present in this folder" -ForegroundColor Yellow
+            Write-Host "         (developer-only tool not required to play) and Rust/Cargo is not installed." -ForegroundColor Yellow
+            if ($bins.Dll) {
+                Write-Host "         Your prebuilt dxgi.dll IS ready right here! Re-run Install-Menyoo.cmd and press [1]" -ForegroundColor Green
+                Write-Host "         to install Menyoo DX12 into your DirectX 12 game or runner folder." -ForegroundColor Green
+            } else {
+                Write-Host "         Download the prebuilt Release .zip from GitHub Releases and press [1] to install." -ForegroundColor Cyan
+            }
+            Write-Host ""
+            return $bins
+        }
+        if ($bins.Dll) {
+            Write-Host "[Ready] Using existing dxgi.dll (no Rust required)." -ForegroundColor Green
+            return $bins
+        }
+        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.1.7-Windows-x64.zip)? You can also install Rust 1.88+ from https://rustup.rs/."
     }
     Write-Host "[Build] Building dxgi.dll + menyoo-preview.exe (cargo build --release)..." -ForegroundColor Green
     Push-Location $RepoRoot
@@ -219,7 +246,7 @@ function Ensure-Built {
     }
     $bins = Resolve-Binaries
     if (-not $bins.Dll) { throw "Expected dxgi.dll after build." }
-    if (-not $bins.Exe) { throw "Expected menyoo-preview.exe after build." }
+    if ($RequirePreview -and (-not $bins.Exe)) { throw "Expected menyoo-preview.exe after build." }
     return $bins
 }
 
@@ -271,7 +298,7 @@ function Get-PopulatedNamesCount([string]$Path) {
         try {
             $j = $raw | ConvertFrom-Json
             $n = 0
-            foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos", "items", "locations")) {
+            foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos", "items", "locations", "vehicle_mod_items")) {
                 $obj = $j.$sec
                 if ($obj) {
                     if ($obj -is [System.Array]) {
@@ -1298,7 +1325,7 @@ function Uninstall-FromGameFolder([string]$Dir) {
             Write-Host "[Uninstall] Removed $dstDll" -ForegroundColor Green
             $removedAny = $true
         } else {
-            Write-Host "[Uninstall] Skipped $dstDll (does not look like Menyoo DX12 proxy — left untouched)" -ForegroundColor Yellow
+            Write-Host "[Uninstall] Skipped $dstDll (does not look like Menyoo DX12 proxy -- left untouched)" -ForegroundColor Yellow
         }
     }
     $chainMark  = Join-Path $stuff ".menyoo_chained_from_ultrawide"
@@ -1563,12 +1590,18 @@ if ($GameDir) {
 # Default / Legacy preview staging mode
 $TargetDir = if ($InstallDir) { [System.IO.Path]::GetFullPath($InstallDir) } else { [System.IO.Path]::GetFullPath("$RepoRoot\menyooStuff") }
 Stage-StuffDir $TargetDir
-$bins = Ensure-Built
+$bins = Ensure-Built -RequirePreview:$LaunchPreview
+
+if ($LaunchPreview -and (-not $bins.Exe -or (-not (Test-Path -LiteralPath $bins.Exe)))) {
+    exit 0
+}
 
 Write-Host ""
 Write-Host "  Ready!" -ForegroundColor Cyan
 Write-Host "  Proxy DLL        : $($bins.Dll)" -ForegroundColor White
-Write-Host "  Preview launcher : $($bins.Exe)" -ForegroundColor White
+if ($bins.Exe) {
+    Write-Host "  Preview launcher : $($bins.Exe)" -ForegroundColor White
+}
 Write-Host "  Config directory : $TargetDir" -ForegroundColor White
 Write-Host ""
 

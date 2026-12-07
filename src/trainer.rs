@@ -59,6 +59,8 @@ pub struct WeatherCatalogEntry {
 /// Persistent custom vehicle preset saved to `menyooStuff/Vehicles/<name>.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedCustomVehicle {
+    /// Exact native vehicle definition, applied during managed creation; zero for custom builds.
+    pub native_preset_hash: u32,
     pub name: String,
     pub hash64: u64,
     pub model_name: String,
@@ -180,6 +182,7 @@ pub struct WeaponCatalogEntry {
     pub category: String,
     pub has_display_name: bool,
     pub hash32: u32,
+    pub inventory_hash32: u32,
     pub award_hash32: u32,
     pub ammo_hash32: u32,
     pub ammo_award_hash32: u32,
@@ -491,7 +494,7 @@ pub struct LoadOutWeapon {
     pub vtable: u64,
     pub pad08: u64,
     pub condition: u64,
-    pub pad18: u32,
+    pub item_hash32: u32,
     pub weapon_hash32: u32,
     pub alt_hash32: u32,
     pub ammo: u32,
@@ -503,6 +506,61 @@ pub struct LoadOutWeapon {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Vec4A(pub [f32; 4]);
+#[derive(Clone,Debug)]
+pub struct NativeWeaponDefinition { pub name:String,pub kind:u8,pub hash32:u32,pub alternative:u32 }
+pub fn native_weapon_definitions()->&'static [NativeWeaponDefinition] {
+    static ENTRIES:std::sync::OnceLock<Vec<NativeWeaponDefinition>>=std::sync::OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let text=std::fs::read_to_string(crate::config::resolve_stuff_dir().join("native-weapon-catalogue.tsv")).unwrap_or_default();
+        parse_native_weapon_definitions(&text)
+    })
+}
+fn parse_native_weapon_definitions(text:&str)->Vec<NativeWeaponDefinition> {
+    text.lines().skip(1).take(1024).filter_map(|line| {
+        let cells:Vec<_>=line.split('\t').collect();if cells.len()!=4 || cells[0].trim().is_empty() {return None;}
+        let kind=cells[1].parse::<u8>().ok()?;if kind>3 {return None;}
+        let hash32=u32::from_str_radix(cells[2].trim_start_matches("0x"),16).ok()?;
+        let alternative=u32::from_str_radix(cells[3].trim_start_matches("0x"),16).ok()?;
+        (hash32!=0).then(||NativeWeaponDefinition{name:cells[0].to_owned(),kind,hash32,alternative})
+    }).collect()
+}
+pub fn native_weapon_definition_present(base:u64,rvas:&RvaTable,kind:u8,hash:u32)->bool {
+    if base==0 || hash==0 {return false;}
+    let global=match kind {0=>rvas.item_info_table,1=>rvas.weapon_info_table,2=>0x999f118,_=>return false};
+    if global==0 {return false;}
+    let Some(table)=safe_read::<u64>((base+global) as usize).filter(|&p|p>0x10000) else {return false;};
+    let Some(relative)=safe_read::<u64>((base+rvas.item_info_base) as usize).filter(|&p|p>0x10000) else {return false;};
+    let Some(count)=safe_read::<u32>((table+0x14) as usize).filter(|&n|n<=32768) else {return false;};
+    let Some(offsets)=safe_read::<u64>((table+0x18) as usize).filter(|&p|p>0x10000) else {return false;};
+    for index in 0..count {
+        let Some(offset)=safe_read::<u32>((offsets+u64::from(index)*4) as usize) else {return false;};
+        if offset==0 {continue;}
+        let info=relative+u64::from(offset);
+        if safe_read::<u32>((info+0x20) as usize)==Some(hash) {
+            return kind==0 || safe_read::<u8>((info+0x19) as usize)==Some(1);
+        }
+    }
+    false
+}
+
+/// Resolve the inventory item underlying a registered weapon preset.
+pub fn weapon_preset_item_hash(base:u64,rvas:&RvaTable,hash:u32)->Option<u32> {
+    if !native_weapon_definition_present(base,rvas,1,hash) {return None;}
+    let table=safe_read::<u64>((base+rvas.weapon_info_table) as usize)?;
+    let relative=safe_read::<u64>((base+rvas.item_info_base) as usize)?;
+    let count=safe_read::<u32>((table+0x14) as usize)?;
+    let offsets=safe_read::<u64>((table+0x18) as usize)?;
+    for index in 0..count {
+        let offset=safe_read::<u32>((offsets+u64::from(index)*4) as usize)?;
+        if offset==0 {continue;}
+        let record=relative+u64::from(offset);
+        if safe_read::<u32>((record+0x20) as usize)==Some(hash) {
+            let item=safe_read::<u64>((record+0x28) as usize).filter(|&p|p>0x10000)?;
+            return safe_read::<u32>((item+rvas.item_info_hash) as usize).filter(|&h|h!=0);
+        }
+    }
+    None
+}
 
 /// 16-byte-aligned entity script handle (`[u64; 2]`) required by `vmovdqa` task/relationship natives.
 #[repr(C, align(16))]
@@ -2142,6 +2200,36 @@ pub struct RvaTable {
     pub fn_destroy_vehicle_now: u64,
     pub fn_destroy_ped_deferred: u64,
     pub fn_delete_vehicle_helper: u64,
+    // Schema v36 (v3.1.6): Reversible Sky Color (`CTimeCycle`), Wind Speed/Dir (`CWind`),
+    // and 3 additional spawn-time ambient ped randomization callsites
+    pub wind_base_speed: u64,
+    pub wind_base_dir_deg: u64,
+    pub wind_gust_force: u64,
+    pub wind_speed_override: u64,
+    pub wind_speed_override_active: u64,
+    pub wind_dir_override_vec4: u64,
+    pub wind_dir_override_active: u64,
+    pub tc_keyframe_buf_a: u64,
+    pub tc_keyframe_buf_b: u64,
+    pub sky_rayleigh_rgb_off: u64,
+    pub sky_mie_scat_rgb_off: u64,
+    pub sky_tint1_rgb_off: u64,
+    pub sky_tint2_rgb_off: u64,
+    pub sky_tint3_rgb_off: u64,
+    pub sky_night1_rgb_off: u64,
+    pub sky_night2_rgb_off: u64,
+    pub sky_moon_rgb_off: u64,
+    pub sky_tc_apply_callsite: u64,
+    pub sky_tc_apply_orig_target: u64,
+    pub rainbo_ped_ambient_callsite_5: u64,
+    pub rainbo_ped_ambient_callsite_6: u64,
+    pub rainbo_ped_inline_callsite: u64,
+    pub rainbo_ped_inline_orig_target: u64,
+    pub fn_set_wind_speed: u64,
+    // Schema v37 functions (Native Mat34V / Metabolism Ped Height Scale Readback & Override)
+    pub fn_ped_get_scale_metab: u64,
+    pub fn_ped_set_scale_override: u64,
+    pub fn_ped_clear_scale_override: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -3510,6 +3598,50 @@ impl RvaTable {
         t.fn_destroy_vehicle_now = parse_json_hex(&text, "destroy_vehicle_now").unwrap_or(0);
         t.fn_destroy_ped_deferred = parse_json_hex(&text, "destroy_ped_deferred").unwrap_or(0);
         t.fn_delete_vehicle_helper = parse_json_hex(&text, "delete_vehicle_helper").unwrap_or(0);
+        // Schema v36 (v3.1.6): Sky Color (`CTimeCycle`), Wind Speed/Dir (`CWind`) & 3 extra ambient ped hooks
+        t.wind_base_speed = parse_json_hex(&text, "wind_base_speed").unwrap_or(0);
+        t.wind_base_dir_deg = parse_json_hex(&text, "wind_base_dir_deg").unwrap_or(0);
+        t.wind_gust_force = parse_json_hex(&text, "wind_gust_force").unwrap_or(0);
+        t.wind_speed_override = parse_json_hex(&text, "wind_speed_override").unwrap_or(0);
+        t.wind_speed_override_active =
+            parse_json_hex(&text, "wind_speed_override_active").unwrap_or(0);
+        t.wind_dir_override_vec4 = parse_json_hex(&text, "wind_dir_override_vec4").unwrap_or(0);
+        t.wind_dir_override_active =
+            parse_json_hex(&text, "wind_dir_override_active").unwrap_or(0);
+        t.tc_keyframe_buf_a = parse_json_hex(&text, "tc_keyframe_buf_a").unwrap_or(0);
+        t.tc_keyframe_buf_b = parse_json_hex(&text, "tc_keyframe_buf_b").unwrap_or(0);
+        t.sky_rayleigh_rgb_off = parse_json_hex(&text, "sky_rayleigh_rgb_off").unwrap_or(0);
+        t.sky_mie_scat_rgb_off = parse_json_hex(&text, "sky_mie_scat_rgb_off").unwrap_or(0);
+        t.sky_tint1_rgb_off = parse_json_hex(&text, "sky_tint1_rgb_off").unwrap_or(0);
+        t.sky_tint2_rgb_off = parse_json_hex(&text, "sky_tint2_rgb_off").unwrap_or(0);
+        t.sky_tint3_rgb_off = parse_json_hex(&text, "sky_tint3_rgb_off").unwrap_or(0);
+        t.sky_night1_rgb_off = parse_json_hex(&text, "sky_night1_rgb_off").unwrap_or(0);
+        t.sky_night2_rgb_off = parse_json_hex(&text, "sky_night2_rgb_off").unwrap_or(0);
+        t.sky_moon_rgb_off = parse_json_hex(&text, "sky_moon_rgb_off").unwrap_or(0);
+        t.sky_tc_apply_callsite = parse_json_hex(&text, "sky_tc_apply_callsite").unwrap_or(0);
+        t.sky_tc_apply_orig_target =
+            parse_json_hex(&text, "sky_tc_apply_orig_target").unwrap_or(0);
+        t.rainbo_ped_ambient_callsite_5 =
+            parse_json_hex(&text, "rainbo_ped_ambient_callsite_5").unwrap_or(0);
+        t.rainbo_ped_ambient_callsite_6 =
+            parse_json_hex(&text, "rainbo_ped_ambient_callsite_6").unwrap_or(0);
+        t.rainbo_ped_inline_callsite =
+            parse_json_hex(&text, "rainbo_ped_inline_callsite").unwrap_or(0);
+        t.rainbo_ped_inline_orig_target =
+            parse_json_hex(&text, "rainbo_ped_inline_orig_target").unwrap_or(0);
+        t.fn_set_wind_speed = parse_json_hex(&text, "set_wind_speed")
+            .or_else(|| parse_json_hex(&text, "fn_set_wind_speed"))
+            .unwrap_or(0);
+        // Schema v37 functions (Native Ped Height Scale Readback & Override)
+        t.fn_ped_get_scale_metab = parse_json_hex(&text, "ped_get_scale_metab")
+            .or_else(|| parse_json_hex(&text, "fn_ped_get_scale_metab"))
+            .unwrap_or(0);
+        t.fn_ped_set_scale_override = parse_json_hex(&text, "ped_set_scale_override")
+            .or_else(|| parse_json_hex(&text, "fn_ped_set_scale_override"))
+            .unwrap_or(0);
+        t.fn_ped_clear_scale_override = parse_json_hex(&text, "ped_clear_scale_override")
+            .or_else(|| parse_json_hex(&text, "fn_ped_clear_scale_override"))
+            .unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -4594,6 +4726,33 @@ impl RvaTable {
             self.fn_destroy_vehicle_now,
             self.fn_destroy_ped_deferred,
             self.fn_delete_vehicle_helper,
+            self.wind_base_speed,
+            self.wind_base_dir_deg,
+            self.wind_gust_force,
+            self.wind_speed_override,
+            self.wind_speed_override_active,
+            self.wind_dir_override_vec4,
+            self.wind_dir_override_active,
+            self.tc_keyframe_buf_a,
+            self.tc_keyframe_buf_b,
+            self.sky_rayleigh_rgb_off,
+            self.sky_mie_scat_rgb_off,
+            self.sky_tint1_rgb_off,
+            self.sky_tint2_rgb_off,
+            self.sky_tint3_rgb_off,
+            self.sky_night1_rgb_off,
+            self.sky_night2_rgb_off,
+            self.sky_moon_rgb_off,
+            self.sky_tc_apply_callsite,
+            self.sky_tc_apply_orig_target,
+            self.rainbo_ped_ambient_callsite_5,
+            self.rainbo_ped_ambient_callsite_6,
+            self.rainbo_ped_inline_callsite,
+            self.rainbo_ped_inline_orig_target,
+            self.fn_set_wind_speed,
+            self.fn_ped_get_scale_metab,
+            self.fn_ped_set_scale_override,
+            self.fn_ped_clear_scale_override,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -7673,6 +7832,7 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
         wep_ptr: u64,
         cat_ptr: u64,
         hash32: u32,
+        inventory_hash32: u32,
         award_hash32: u32,
         ammo_hash32: u32,
         ammo_award_hash32: u32,
@@ -7729,9 +7889,18 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             if hash32 == 0 || !seen.insert(hash32) {
                 continue;
             }
-            let wep_ptr = reader
+            // Ambient/internal presets are not extra player-facing weapon variants.
+            let catalogue_definition=native_weapon_definitions().iter().find(|d|d.hash32==hash32);
+            if table_rva==rvas.weapon_info_table && catalogue_definition.is_none() {continue;}
+            let equipment=catalogue_definition.is_some_and(|d|matches!(d.name.as_str(),"Binoculars"|"Torch"|"Fishing Rod"));
+            let definition_target = reader
                 .read::<u64>((item_info + rvas.item_info_wep_ptr) as usize)
                 .unwrap_or(0);
+            // Presets point to a CItemInfo, whose weapon pointer is one level deeper.
+            // Treating the item itself as CWeaponInfo produced bogus ammo/groups/base names.
+            let wep_ptr = if table_rva == rvas.weapon_info_table && definition_target > 0x10000 {
+                reader.read::<u64>((definition_target + rvas.item_info_wep_ptr) as usize).unwrap_or(0)
+            } else { definition_target };
             if wep_ptr < 0x10000 {
                 continue;
             }
@@ -7784,7 +7953,7 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
                     && matches!(reader.read::<u32>((sub + 0x28) as usize).unwrap_or(0), 1..=64);
                 let in_wep_table_and_inv = table_rva == rvas.weapon_info_table
                     && (cat_direct_ok.contains(&hash32) || award_map.contains_key(&hash32));
-                if !valid_dmg && !in_wep_table_and_inv {
+                if !valid_dmg && !in_wep_table_and_inv && !equipment {
                     continue;
                 }
             }
@@ -7797,7 +7966,11 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             let direct_ok = cat_direct_ok.contains(&hash32);
             let in_inv_db = direct_ok || award_hash32 != 0;
             let cat_ptr = hash_to_cat_ptr.get(&hash32).copied().unwrap_or(0);
+            let inventory_hash32=if table_rva==rvas.weapon_info_table {
+                reader.read::<u32>((definition_target+rvas.item_info_hash) as usize).unwrap_or(hash32)
+            } else {hash32};
             raw_weps.push(RawWep {
+                inventory_hash32,
                 item_info,
                 wep_ptr,
                 cat_ptr,
@@ -7912,8 +8085,13 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             live_name = text_map.get(&w.hash32).cloned();
         }
 
-        let db_name = crate::names::lookup_weapon(w.hash32);
-        let (name, has_display_name) = if let Some(real) = live_name {
+        // Exact definition labels take precedence over inherited base-model text.
+        let db_name = native_weapon_definitions().iter().find(|d|d.hash32==w.hash32)
+            .map(|d|d.name.clone()).or_else(||crate::names::lookup_weapon(w.hash32));
+        let (name, has_display_name) = if let Some(exact) = db_name.clone() {
+            named_count += 1;
+            (exact, true)
+        } else if let Some(real) = live_name {
             named_count += 1;
             (real, true)
         } else if let Some(db) = db_name.clone() {
@@ -7955,11 +8133,12 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             category,
             has_display_name,
             hash32: w.hash32,
+            inventory_hash32: w.inventory_hash32,
             award_hash32: w.award_hash32,
             ammo_hash32: w.ammo_hash32,
             ammo_award_hash32: w.ammo_award_hash32,
             ammo_types: w.ammo_types,
-            weapon_group: reader.read::<u64>((w.wep_ptr + rvas.wep_holder_info_off) as usize).filter(|&info|info>0x10000).and_then(|info|reader.read::<u32>((info+0x2c) as usize)).unwrap_or(0),
+            weapon_group: w.group_hash,
             is_firearm: w.is_firearm,
             in_inv_db: w.in_inv_db,
             free_award: w.free_award,
@@ -10491,6 +10670,9 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         veh.disable_clone_key,
         veh.disable_tracker,
     );
+    let json = if veh.native_preset_hash != 0 {
+        json.replacen("{", &format!("{{\n  \"native_preset_hash\": \"0x{:08x}\",", veh.native_preset_hash), 1)
+    } else { json };
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
@@ -10566,6 +10748,7 @@ pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVe
     let paint_ids = parse_json_u8_array4(&text, "paint_ids")
         .unwrap_or([paint_preset_idx.min(255) as u8, 0, 0, 0]);
     Some(SavedCustomVehicle {
+        native_preset_hash: parse_json_hex(&text,"native_preset_hash").unwrap_or(0) as u32,
         name: extract_json_str(&text, "name").unwrap_or_else(|| name.to_owned()),
         hash64: parse_json_hex(&text, "hash64").unwrap_or(0),
         model_name: extract_json_str(&text, "model_name").unwrap_or_default(),
@@ -11077,6 +11260,15 @@ pub fn save_part_preset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn native_loadout_descriptor_distinguishes_item_spec_and_kit_abi() {
+        assert_eq!(std::mem::size_of::<LoadOutWeapon>(),0x30);
+        assert_eq!(std::mem::offset_of!(LoadOutWeapon,item_hash32),0x18);
+        assert_eq!(std::mem::offset_of!(LoadOutWeapon,weapon_hash32),0x1c);
+        assert_eq!(std::mem::offset_of!(LoadOutWeapon,alt_hash32),0x20);
+        let text="name\tkind\thash\talternative\nKit\t2\t0x1234\t0x5678\nBad\t9\t0x12\t0\nBadHex\t1\txyz\t0\nZero\t0\t0\t0\nEquipment\t3\t0x42\t0x43\n";
+        let rows=parse_native_weapon_definitions(text);
+        assert_eq!(rows.len(),2);assert_eq!(rows[0].kind,2);assert_eq!(rows[0].alternative,0x5678);assert_eq!(rows[1].kind,3);
+    }
 
     #[test]
     fn optional_ambient_voice_getter_loads_without_changing_legacy_profiles() {
@@ -11102,6 +11294,7 @@ mod tests {
             category: classify_weapon_category(name, firearm).to_owned(),
             has_display_name: true,
             hash32: h,
+            inventory_hash32: h,
             award_hash32: 0,
             ammo_hash32: 0,
             ammo_award_hash32: 0,
@@ -11150,6 +11343,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let veh = SavedCustomVehicle {
+            native_preset_hash: 0x12345678,
             name: "Neon Coupe Build".into(),
             hash64: 0x1122_3344_5566_7788,
             model_name: "coupe_turbo".into(),
@@ -11183,6 +11377,7 @@ mod tests {
         assert_eq!(list_saved_vehicles(&dir), vec!["Neon Coupe Build"]);
         let loaded_v = load_custom_vehicle(&dir, "Neon Coupe Build").expect("load custom vehicle");
         assert_eq!(loaded_v.hash64, veh.hash64);
+        assert_eq!(loaded_v.native_preset_hash,0x12345678);
         assert_eq!(loaded_v.model_name, "coupe_turbo");
         assert_eq!(loaded_v.primary_rgb, veh.primary_rgb);
         assert_eq!(loaded_v.secondary_rgb, veh.secondary_rgb);
@@ -12278,6 +12473,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("menyoo_v313_saved_veh_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let full = SavedCustomVehicle {
+            native_preset_hash: 0,
             name: "ApexGT_v313".into(),
             hash64: 0xDEAD_BEEF_0001_0002,
             model_name: "apex_gt".into(),
@@ -12525,5 +12721,104 @@ mod tests {
         assert!(!axes.muscle_ids.contains(&0xAA01));
         assert_eq!(axes.fat_ids, vec![0xCC01]);
         assert_eq!(axes.all_ids.len(), 7);
+    }
+
+    #[test]
+    fn v316_schema_v36_sky_wind_and_rainbo_ped_rvas() {
+        let json = r#"{
+            "schema_version": 36,
+            "globals": {
+                "wind_base_speed": "0x01010010",
+                "wind_base_dir_deg": "0x01010014",
+                "wind_gust_force": "0x01010018",
+                "wind_speed_override": "0x01010020",
+                "wind_speed_override_active": "0x01010028",
+                "wind_dir_override_vec4": "0x01010030",
+                "wind_dir_override_active": "0x01010040",
+                "tc_keyframe_buf_a": "0x01020000",
+                "tc_keyframe_buf_b": "0x01021700"
+            },
+            "offsets": {
+                "sky_rayleigh_rgb_off": "0x0100",
+                "sky_mie_scat_rgb_off": "0x0110",
+                "sky_tint1_rgb_off": "0x0120",
+                "sky_tint2_rgb_off": "0x0130",
+                "sky_tint3_rgb_off": "0x0140",
+                "sky_night1_rgb_off": "0x0150",
+                "sky_night2_rgb_off": "0x0160",
+                "sky_moon_rgb_off": "0x0170"
+            },
+            "hooks": {
+                "sky_tc_apply_callsite": "0x01030000",
+                "sky_tc_apply_orig_target": "0x01030100",
+                "rainbo_ped_ambient_callsite_5": "0x01030200",
+                "rainbo_ped_ambient_callsite_6": "0x01030300",
+                "rainbo_ped_inline_callsite": "0x01030400",
+                "rainbo_ped_inline_orig_target": "0x01030500"
+            },
+            "functions": {
+                "set_wind_speed": "0x01040000"
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v36_rva_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir v36 test");
+        std::fs::write(dir.join("rvas.json"), "{}").expect("write empty rvas.json");
+        let base_count = RvaTable::load(&dir).populated_count();
+        std::fs::write(dir.join("rvas.json"), json).expect("write rvas.json");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(t.wind_base_speed, 0x0101_0010);
+        assert_eq!(t.wind_dir_override_active, 0x0101_0040);
+        assert_eq!(t.tc_keyframe_buf_a, 0x0102_0000);
+        assert_eq!(t.tc_keyframe_buf_b, 0x0102_1700);
+        assert_eq!(t.sky_rayleigh_rgb_off, 0x0100);
+        assert_eq!(t.sky_moon_rgb_off, 0x0170);
+        assert_eq!(t.sky_tc_apply_callsite, 0x0103_0000);
+        assert_eq!(t.sky_tc_apply_orig_target, 0x0103_0100);
+        assert_eq!(t.rainbo_ped_ambient_callsite_5, 0x0103_0200);
+        assert_eq!(t.rainbo_ped_ambient_callsite_6, 0x0103_0300);
+        assert_eq!(t.rainbo_ped_inline_callsite, 0x0103_0400);
+        assert_eq!(t.rainbo_ped_inline_orig_target, 0x0103_0500);
+        assert_eq!(t.fn_set_wind_speed, 0x0104_0000);
+        assert_eq!(t.populated_count(), base_count + 24);
+    }
+
+    #[test]
+    fn v317_schema_v37_native_height_scale_rvas() {
+        let json = r#"{
+            "schema_version": 37,
+            "functions": {
+                "ped_get_scale_metab": "0x01050010",
+                "ped_set_scale_override": "0x01050020",
+                "ped_clear_scale_override": "0x01050030"
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v37_rva_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir v37 test");
+        std::fs::write(dir.join("rvas.json"), "{}").expect("write empty rvas.json");
+        let base_count = RvaTable::load(&dir).populated_count();
+        std::fs::write(dir.join("rvas.json"), json).expect("write rvas.json");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(t.fn_ped_get_scale_metab, 0x0105_0010);
+        assert_eq!(t.fn_ped_set_scale_override, 0x0105_0020);
+        assert_eq!(t.fn_ped_clear_scale_override, 0x0105_0030);
+        assert_eq!(t.populated_count(), base_count + 3);
     }
 }

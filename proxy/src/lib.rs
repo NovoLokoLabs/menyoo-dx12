@@ -991,6 +991,11 @@ static DIAG_FIRST_MENU_OPEN_DRAW_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_OPEN_KEY_SEEN_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_SL_UNWRAP_LOGGED: AtomicBool = AtomicBool::new(false);
 static DIAG_SL_BACK_UNWRAP_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Frame counter when the overlay first became idle (`!want_overlay`); once idle for
+/// `OVERLAY_IDLE_RECLAIM_FRAMES` (~5-10s) and GPU fences have retired non-blocking, we drop
+/// `GpuSurface` (~25 MB VRAM) back to `0.0 MB` while keeping compiled `d3d12_quad` PSOs warm!
+static OVERLAY_IDLE_SINCE_FRAME: AtomicU64 = AtomicU64::new(0);
+const OVERLAY_IDLE_RECLAIM_FRAMES: u64 = 300;
 
 /// Official NVIDIA Streamline proxy base interface IID (`{ADEC44E2-61F0-45C3-AD9F-1B37379284FF}`).
 /// Standard COM `QueryInterface` returns the underlying native interface with a proper `+1` COM
@@ -1068,6 +1073,292 @@ fn proxy_log(line: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Zero-Heap Chained `SetUnhandledExceptionFilter` Fatal-Crash Breadcrumb
+// (NEVER a VEH — zero overhead, never intercepts emulator guard/page faults!)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct WinExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: *const WinExceptionRecord,
+    exception_address: *const c_void,
+    number_parameters: u32,
+    _pad: u32,
+    exception_information: [usize; 15],
+}
+
+#[repr(C)]
+struct WinExceptionPointers {
+    exception_record: *const WinExceptionRecord,
+    context_record: *const c_void,
+}
+
+type UnhandledExceptionFilterFn =
+    unsafe extern "system" fn(*const WinExceptionPointers) -> i32;
+
+const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+const EXCEPTION_IN_PAGE_ERROR: u32 = 0xC000_0006;
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+const FILE_APPEND_DATA: u32 = 0x0004;
+const FILE_SHARE_RW: u32 = 0x0001 | 0x0002;
+const OPEN_ALWAYS: u32 = 4;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "SetUnhandledExceptionFilter"]
+    fn k32_set_unhandled_exception_filter(
+        filter: Option<UnhandledExceptionFilterFn>,
+    ) -> Option<UnhandledExceptionFilterFn>;
+    #[link_name = "GetModuleHandleExW"]
+    fn k32_get_module_handle_ex_w(
+        dw_flags: u32,
+        lp_module_name: *const u16,
+        ph_module: *mut *mut c_void,
+    ) -> i32;
+    #[link_name = "CreateFileW"]
+    fn k32_create_file_w(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *const c_void,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: *mut c_void,
+    ) -> *mut c_void;
+    #[link_name = "WriteFile"]
+    fn k32_write_file(
+        h_file: *mut c_void,
+        lp_buffer: *const c_void,
+        n_number_of_bytes_to_write: u32,
+        lp_number_of_bytes_written: *mut u32,
+        lp_overlapped: *mut c_void,
+    ) -> i32;
+    #[link_name = "FlushFileBuffers"]
+    fn k32_flush_file_buffers(h_file: *mut c_void) -> i32;
+}
+
+static CRASH_FILTER_INSTALLED: Once = Once::new();
+static CRASH_FILTER_FIRED: AtomicBool = AtomicBool::new(false);
+static PREV_UNHANDLED_FILTER: AtomicUsize = AtomicUsize::new(0);
+static CRASH_PROXY_BASE: AtomicUsize = AtomicUsize::new(0);
+static CRASH_PROXY_SIZE: AtomicUsize = AtomicUsize::new(0);
+static CRASH_TARGET_BASE: AtomicUsize = AtomicUsize::new(0);
+static CRASH_TARGET_SIZE: AtomicUsize = AtomicUsize::new(0);
+static CRASH_LOG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
+
+struct StackBufWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl std::fmt::Write for StackBufWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let rem = self.buf.len().saturating_sub(self.pos);
+        let take = s.len().min(rem);
+        self.buf[self.pos..self.pos + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.pos += take;
+        Ok(())
+    }
+}
+
+/// Zero-heap formatter producing ONE concise fatal-crash breadcrumb line into `buf`.
+fn format_crash_breadcrumb_line(
+    buf: &mut [u8],
+    code: u32,
+    rip: usize,
+    addr: usize,
+    target_base: usize,
+    target_size: usize,
+    proxy_base: usize,
+    proxy_size: usize,
+    ext_module: Option<(&str, usize)>,
+) -> usize {
+    use std::fmt::Write;
+    let mut w = StackBufWriter { buf, pos: 0 };
+    let _ = write!(w, "[Menyoo Crash] exc=0x{code:08X} rip=0x{rip:X} (");
+    if target_base != 0
+        && target_size != 0
+        && rip >= target_base
+        && rip < target_base.saturating_add(target_size)
+    {
+        let _ = write!(w, "target+0x{:X}", rip - target_base);
+    } else if proxy_base != 0
+        && proxy_size != 0
+        && rip >= proxy_base
+        && rip < proxy_base.saturating_add(proxy_size)
+    {
+        let _ = write!(w, "proxy+0x{:X}", rip - proxy_base);
+    } else if let Some((name, mod_base)) = ext_module {
+        if !name.is_empty() && mod_base != 0 && rip >= mod_base {
+            let _ = write!(w, "ext:{name}+0x{:X}", rip - mod_base);
+        } else {
+            let _ = w.write_str("ext");
+        }
+    } else {
+        let _ = w.write_str("ext");
+    }
+    let _ = write!(w, ") addr=0x{addr:X}\n");
+    w.pos
+}
+
+/// Resolves an ASCII module basename & base address for an arbitrary `rip` using only stack buffers.
+fn resolve_ext_module_basename<'a>(rip: usize, out: &'a mut [u8; 64]) -> Option<(&'a str, usize)> {
+    if rip < 0x10000 {
+        return None;
+    }
+    let mut hmod: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        k32_get_module_handle_ex_w(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            rip as *const u16,
+            &mut hmod,
+        )
+    };
+    if ok == 0 || hmod.is_null() {
+        return None;
+    }
+    let mut wpath = [0u16; 260];
+    let n = unsafe { GetModuleFileNameW(hmod, wpath.as_mut_ptr(), wpath.len() as u32) as usize };
+    if n == 0 || n >= wpath.len() {
+        return None;
+    }
+    let mut start = 0usize;
+    for (i, &cu) in wpath[..n].iter().enumerate() {
+        if cu == b'\\' as u16 || cu == b'/' as u16 {
+            start = i + 1;
+        }
+    }
+    let mut len = 0usize;
+    for &cu in &wpath[start..n] {
+        if len >= out.len() {
+            break;
+        }
+        out[len] = if (0x20..=0x7E).contains(&cu) {
+            cu as u8
+        } else {
+            b'?'
+        };
+        len += 1;
+    }
+    let name = std::str::from_utf8(&out[..len]).ok()?;
+    Some((name, hmod as usize))
+}
+
+unsafe extern "system" fn menyoo_unhandled_exception_filter(
+    ptrs: *const WinExceptionPointers,
+) -> i32 {
+    if !CRASH_FILTER_FIRED.swap(true, Ordering::AcqRel)
+        && menyoo_dx12::proxy_log_enabled()
+        && !ptrs.is_null()
+        && let Some(log_path_w) = CRASH_LOG_PATH_W.get()
+    {
+        let rec_ptr = unsafe { (*ptrs).exception_record };
+        if !rec_ptr.is_null() {
+            let rec = unsafe { &*rec_ptr };
+            let code = rec.exception_code;
+            let rip = rec.exception_address as usize;
+            let addr = if matches!(code, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR)
+                && rec.number_parameters >= 2
+            {
+                rec.exception_information[1]
+            } else {
+                0
+            };
+            let target_base = CRASH_TARGET_BASE.load(Ordering::Acquire);
+            let target_size = CRASH_TARGET_SIZE.load(Ordering::Acquire);
+            let proxy_base = CRASH_PROXY_BASE.load(Ordering::Acquire);
+            let proxy_size = CRASH_PROXY_SIZE.load(Ordering::Acquire);
+            let mut ext_name_buf = [0u8; 64];
+            let ext_mod = resolve_ext_module_basename(rip, &mut ext_name_buf);
+
+            let mut line_buf = [0u8; 256];
+            let len = format_crash_breadcrumb_line(
+                &mut line_buf,
+                code,
+                rip,
+                addr,
+                target_base,
+                target_size,
+                proxy_base,
+                proxy_size,
+                ext_mod,
+            );
+            if len > 0 {
+                let h = unsafe {
+                    k32_create_file_w(
+                        log_path_w.as_ptr(),
+                        FILE_APPEND_DATA,
+                        FILE_SHARE_RW,
+                        std::ptr::null(),
+                        OPEN_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if !h.is_null() && (h as isize) != -1 {
+                    let mut written = 0u32;
+                    unsafe {
+                        let _ = k32_write_file(
+                            h,
+                            line_buf.as_ptr().cast(),
+                            len as u32,
+                            &mut written,
+                            std::ptr::null_mut(),
+                        );
+                        let _ = k32_flush_file_buffers(h);
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
+    let prev = PREV_UNHANDLED_FILTER.load(Ordering::Acquire);
+    if prev != 0 {
+        let f: UnhandledExceptionFilterFn = unsafe { std::mem::transmute(prev) };
+        return unsafe { f(ptrs) };
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+fn install_crash_breadcrumb_filter() {
+    CRASH_FILTER_INSTALLED.call_once(|| {
+        let proxy_base = DLL_HMODULE.load(Ordering::Relaxed);
+        if proxy_base != 0 {
+            CRASH_PROXY_BASE.store(proxy_base, Ordering::Release);
+            CRASH_PROXY_SIZE.store(module_image_size(proxy_base), Ordering::Release);
+        }
+        let log_path = proxy_stuff_dir().join("menyoo_proxy.log");
+        let _ = CRASH_LOG_PATH_W.get_or_init(|| {
+            use std::os::windows::ffi::OsStrExt;
+            let mut wide: Vec<u16> = log_path.as_os_str().encode_wide().collect();
+            wide.push(0);
+            wide
+        });
+        let prev = unsafe {
+            k32_set_unhandled_exception_filter(Some(menyoo_unhandled_exception_filter))
+        };
+        if let Some(f) = prev {
+            let addr = f as *const () as usize;
+            if addr != menyoo_unhandled_exception_filter as *const () as usize {
+                PREV_UNHANDLED_FILTER.store(addr, Ordering::Release);
+            }
+        }
+    });
+}
+
+fn update_crash_target_range(base: usize) {
+    if base != 0 {
+        let sz = module_image_size(base);
+        CRASH_TARGET_SIZE.store(if sz != 0 { sz } else { 0x1000_0000 }, Ordering::Release);
+        CRASH_TARGET_BASE.store(base, Ordering::Release);
+    }
+}
+
 fn current_exe_name() -> String {
     let mut buf = [0u16; 1024];
     let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) as usize };
@@ -1085,6 +1376,7 @@ fn boot_menyoo_proxy_once() {
             return;
         }
         install_host_input_iat_hooks();
+        install_crash_breadcrumb_filter();
         let open_vk = menyoo_dx12::open_key_vk();
         let stuff = menyoo_dx12::config::resolve_stuff_dir();
         let rvas_init = menyoo_dx12::trainer::RvaTable::load(&stuff);
@@ -1132,6 +1424,7 @@ fn boot_menyoo_proxy_once() {
                             }
                         }
                         if let Some(base) = menyoo_dx12::auto_detect_title_image_base(&rvas) {
+                            update_crash_target_range(base);
                             menyoo_dx12::set_title_image_base(base);
                             proxy_log(&format!(
                                 "[Menyoo DX12] Matched target PE base=0x{base:X} hook_installed={}",
@@ -1803,6 +2096,37 @@ fn transition_barrier(
     }
 }
 
+fn try_reclaim_idle_overlay_surface(sc_raw: *mut c_void) {
+    let Some(lock) = SWAPCHAINS.get() else {
+        return;
+    };
+    let Ok(mut reg) = lock.try_lock() else {
+        return;
+    };
+    let Some(key) = reg.resolve_key(sc_raw) else {
+        return;
+    };
+    let Some(dev_ptr) = reg.ctxs.get(&key).map(|c| c.device.as_raw() as usize) else {
+        return;
+    };
+    // Strictly non-blocking GPU retirement check across ALL swapchains sharing `dev_ptr`!
+    let all_retired = reg
+        .ctxs
+        .values()
+        .filter(|c| (c.device.as_raw() as usize) == dev_ptr)
+        .all(|c| {
+            c.fence_val == 0 || {
+                let done = unsafe { c.fence.GetCompletedValue() };
+                done == u64::MAX || done >= c.fence_val
+            }
+        });
+    drop(reg);
+    if all_retired {
+        menyoo_dx12::gpu::release_idle_surface(dev_ptr);
+        OVERLAY_IDLE_SINCE_FRAME.store(0, Ordering::Relaxed);
+    }
+}
+
 fn composite_on_swapchain(sc_raw: *mut c_void) -> bool {
     menyoo_dx12::note_present_frame();
     if !FIRST_PRESENT_LOGGED.load(Ordering::Relaxed)
@@ -1816,6 +2140,21 @@ fn composite_on_swapchain(sc_raw: *mut c_void) -> bool {
     let want_postfx = menyoo_dx12::live_postfx_params().is_some();
     let want_overlay = menyoo_dx12::has_overlay_to_draw();
     let want_fps = menyoo_dx12::wants_fps_telemetry();
+    // Whenever no 2D overlay/HUD is visible (even if Vision Hax Post-FX or FPS Telemetry is active),
+    // reclaim the idle `GpuSurface` (~24.9 MB VRAM -> 0.0 MB) after `OVERLAY_IDLE_RECLAIM_FRAMES`.
+    if !want_overlay {
+        if menyoo_dx12::gpu::has_live_surface() {
+            let cur_frame = menyoo_dx12::menu::BRIDGE.frame_count.load(Ordering::Relaxed);
+            let idle_since = OVERLAY_IDLE_SINCE_FRAME.load(Ordering::Relaxed);
+            if idle_since == 0 {
+                OVERLAY_IDLE_SINCE_FRAME.store(cur_frame.max(1), Ordering::Relaxed);
+            } else if cur_frame.saturating_sub(idle_since) >= OVERLAY_IDLE_RECLAIM_FRAMES {
+                try_reclaim_idle_overlay_surface(sc_raw);
+            }
+        }
+    } else if OVERLAY_IDLE_SINCE_FRAME.load(Ordering::Relaxed) != 0 {
+        OVERLAY_IDLE_SINCE_FRAME.store(0, Ordering::Relaxed);
+    }
     // Ultra-fast 0.00 ms closed-menu passthrough: ZERO mutex locks, ZERO OS memory queries,
     // and ZERO Direct-queue `ExecuteCommandLists` / `Signal` submits (preserves Smooth Motion / FG!).
     if !want_postfx && !want_overlay && !want_fps {
@@ -2130,6 +2469,7 @@ fn drain_swapchain_before_resize(sc_raw: *mut c_void) {
     if drained_dev != 0 {
         // GPU work on this queue is 100% retired: flush any completed readback snapshot and drop
         // old-resolution Post-FX scratch textures BEFORE DXGI reallocates swapchain backbuffers!
+        OVERLAY_IDLE_SINCE_FRAME.store(0, Ordering::Relaxed);
         menyoo_dx12::gpu::on_swapchain_resize(drained_dev);
         menyoo_dx12::d3d12_quad::on_swapchain_resize(drained_dev);
     }
@@ -2366,10 +2706,17 @@ unsafe extern "system" fn proxy_wndproc(
         menyoo_dx12::notify_focus_lost();
     }
 
-    if msg == WM_MOUSEWHEEL && menyoo_dx12::is_open() {
-        let delta = ((wparam >> 16) as u16) as i16 as i32;
-        menyoo_dx12::notify_mouse_wheel(delta);
-        return 0;
+    if msg == WM_MOUSEWHEEL {
+        if menyoo_dx12::is_open() {
+            let delta = ((wparam >> 16) as u16) as i16 as i32;
+            menyoo_dx12::notify_mouse_wheel(delta);
+            return 0;
+        }
+        if menyoo_dx12::telekinesis_wheel_capture_active() {
+            let delta = ((wparam >> 16) as u16) as i16 as i32;
+            menyoo_dx12::notify_telekinesis_wheel(delta);
+            return 0;
+        }
     }
     if let Some((btn_bit, is_up)) = wndproc_mouse_btn_bit(msg, wparam) {
         if is_up {
@@ -3558,6 +3905,14 @@ unsafe fn filter_raw_input_packet(p_data: *mut c_void, pkt_len: usize) {
             }
             pkt.mouse.ul_buttons = (pkt.mouse.ul_buttons & 0xFFFF_0000) | u32::from(flags);
         }
+        if !block_all && menyoo_dx12::telekinesis_wheel_capture_active() {
+            const RI_MOUSE_WHEEL: u32 = 0x0400;
+            if (pkt.mouse.ul_buttons & RI_MOUSE_WHEEL) != 0 {
+                // Keep mouse aim (`l_last_x/y`) and LMB/RMB clicks 100% live while stripping ONLY
+                // vertical wheel so Telekinesis push/pull never cycles weapons in RawInput games.
+                pkt.mouse.ul_buttons &= !(RI_MOUSE_WHEEL | 0xFFFF_0000);
+            }
+        }
     } else if hdr.dw_type == RIM_TYPEKEYBOARD && pkt_len >= std::mem::size_of::<RawInputKeyboardPacket>() {
         let pkt = unsafe { &mut *(p_data as *mut RawInputKeyboardPacket) };
         let vkey = u32::from(pkt.keyboard.vkey);
@@ -3993,6 +4348,11 @@ unsafe extern "system" fn hook_read_file(
         return ok;
     }
     if ok != 0 {
+        // If the caller reused an `OVERLAPPED` after an earlier cancelled async read, purge any
+        // stale pending record before filtering this synchronous completion.
+        if !lp_overlapped.is_null() && PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Relaxed) != 0 {
+            let _ = take_pending_hid_overlapped(lp_overlapped as usize, h_file as usize);
+        }
         // Synchronous completion (even on `FILE_FLAG_OVERLAPPED` handles when a HID report is ready).
         let len = if !lp_number_of_bytes_read.is_null() {
             unsafe { *lp_number_of_bytes_read as usize }
@@ -4015,6 +4375,10 @@ unsafe extern "system" fn hook_read_file(
                 n_number_of_bytes_to_read as usize,
                 kind,
             );
+        } else if PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Relaxed) != 0 {
+            // Hard read error (e.g. `ERROR_DEVICE_NOT_CONNECTED` on USB unplug): drop any stale
+            // pending slot for this `OVERLAPPED` so a later call never touches freed caller memory.
+            let _ = take_pending_hid_overlapped(lp_overlapped as usize, h_file as usize);
         }
         unsafe {
             SetLastError(err);
@@ -4439,9 +4803,13 @@ unsafe fn should_swallow_sdl_event(ev_ptr: *const c_void, is_v2: bool, consume: 
             }
             false
         }
-        SDL_EVENT_MOUSE_MOTION
-        | SDL_EVENT_MOUSE_WHEEL
-        | SDL_EVENT_JOYSTICK_AXIS_MOTION => menyoo_dx12::blocks_game_all_analog_and_mouse(),
+        SDL_EVENT_MOUSE_WHEEL => {
+            menyoo_dx12::blocks_game_all_analog_and_mouse()
+                || menyoo_dx12::telekinesis_wheel_capture_active()
+        }
+        SDL_EVENT_MOUSE_MOTION | SDL_EVENT_JOYSTICK_AXIS_MOTION => {
+            menyoo_dx12::blocks_game_all_analog_and_mouse()
+        }
         t if (!is_v2 && t == SDL3_EVENT_GAMEPAD_REMOVED)
             || (is_v2 && t == SDL2_EVENT_CONTROLLER_REMOVED) =>
         {
@@ -7849,6 +8217,286 @@ mod tests {
         reset_direct_hid_tracking_tables();
         clear_all_swallowed_input_bitmaps();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v316_telekinesis_closed_menu_mouse_wheel_capture_and_rawinput_aim_isolation() {
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "menyoo_proxy_v316_tk_wheel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        assert!(menyoo_dx12::enable_proxy_mode(Some(tmp.clone())));
+        const RB_LEFT: u32 = 0x800 | 0x100;
+        if menyoo_dx12::is_open() {
+            let _ = menyoo_dx12::feed_gamepad_buttons(RB_LEFT, true);
+            let _ = menyoo_dx12::feed_gamepad_buttons(0, true);
+        }
+        assert!(!menyoo_dx12::is_open());
+        menyoo_dx12::set_telekinesis_wheel_capture(false);
+
+        static TK_WHEEL_FWD: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn mock_tk_wndproc(
+            _hwnd: HWND,
+            msg: u32,
+            _wp: WPARAM,
+            _lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_MOUSEWHEEL {
+                TK_WHEEL_FWD.fetch_add(1, Ordering::Relaxed);
+            }
+            99
+        }
+        let fake_hwnd = 0x3333_4444usize as HWND;
+        if let Ok(mut map) = orig_wndprocs().lock() {
+            map.insert(fake_hwnd as usize, mock_tk_wndproc as *const () as isize);
+        }
+        FAST_WNDPROC_FN.store(mock_tk_wndproc as *const () as usize, Ordering::Relaxed);
+        FAST_WNDPROC_HWND.store(fake_hwnd as usize, Ordering::Release);
+        TK_WHEEL_FWD.store(0, Ordering::Relaxed);
+
+        // 1. Capture OFF: closed-menu `WM_MOUSEWHEEL` + RawInput `RI_MOUSE_WHEEL` pass straight through!
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, (120u16 as usize) << 16, 0) }, 99);
+        assert_eq!(TK_WHEEL_FWD.load(Ordering::Relaxed), 1);
+        assert_eq!(menyoo_dx12::take_telekinesis_wheel_delta(), 0);
+
+        let mut mp = RawInputMousePacket {
+            header: RawInputHeader {
+                dw_type: RIM_TYPEMOUSE,
+                dw_size: std::mem::size_of::<RawInputMousePacket>() as u32,
+                h_device: std::ptr::null_mut(),
+                w_param: 0,
+            },
+            mouse: RawMouse {
+                us_flags: 0,
+                _pad: 0,
+                ul_buttons: ((120u32) << 16) | 0x0400 | 0x0001, // RI_MOUSE_WHEEL + LMB down
+                ul_raw_buttons: 0,
+                l_last_x: 18,
+                l_last_y: -9,
+                ul_extra_information: 0,
+            },
+        };
+        unsafe {
+            filter_raw_input_packet(
+                (&mut mp as *mut RawInputMousePacket).cast(),
+                std::mem::size_of::<RawInputMousePacket>(),
+            );
+        }
+        assert_eq!(mp.mouse.ul_buttons & 0x0400, 0x0400, "RawInput wheel untouched when Telekinesis capture OFF");
+
+        // 2. Capture ON (levitating entity while menu closed):
+        //    - `WM_MOUSEWHEEL` swallowed (`0`) & accumulated into `take_telekinesis_wheel_delta()`!
+        //    - `RawInput` strips ONLY `RI_MOUSE_WHEEL` while keeping aim (`l_last_x/y`) & LMB click 100% live!
+        //    - `SDL_EVENT_MOUSE_WHEEL` swallowed cleanly!
+        menyoo_dx12::set_telekinesis_wheel_capture(true);
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, (120u16 as usize) << 16, 0) }, 0);
+        let neg_wp = ((-120i16 as u16) as usize) << 16;
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, neg_wp, 0) }, 0);
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, (240u16 as usize) << 16, 0) }, 0);
+        assert_eq!(TK_WHEEL_FWD.load(Ordering::Relaxed), 1, "Telekinesis wheel must not leak to game WndProc");
+        assert_eq!(menyoo_dx12::take_telekinesis_wheel_delta(), 240);
+
+        unsafe {
+            filter_raw_input_packet(
+                (&mut mp as *mut RawInputMousePacket).cast(),
+                std::mem::size_of::<RawInputMousePacket>(),
+            );
+        }
+        assert_eq!(mp.mouse.ul_buttons, 0x0001, "RI_MOUSE_WHEEL stripped while LMB throw click stays intact");
+        assert_eq!((mp.mouse.l_last_x, mp.mouse.l_last_y), (18, -9), "mouse aiming stays 100% live");
+
+        let mut ev_w = [0u8; SDL3_EVENT_STRIDE];
+        ev_w[0..4].copy_from_slice(&SDL_EVENT_MOUSE_WHEEL.to_le_bytes());
+        assert!(unsafe { should_swallow_sdl_event(ev_w.as_ptr().cast(), false, true) });
+
+        // 3. Capture OFF again: normal game scroll resumes immediately!
+        menyoo_dx12::set_telekinesis_wheel_capture(false);
+        assert_eq!(unsafe { proxy_wndproc(fake_hwnd, WM_MOUSEWHEEL, (120u16 as usize) << 16, 0) }, 99);
+        assert_eq!(TK_WHEEL_FWD.load(Ordering::Relaxed), 2);
+        assert!(!unsafe { should_swallow_sdl_event(ev_w.as_ptr().cast(), false, true) });
+
+        // Cleanup
+        let _ = remove_wndproc_entry(fake_hwnd as usize);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v317_direct_hid_overlapped_reused_sync_and_unplug_purge() {
+        const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+        let _guard = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        static MODE: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn fake_read_file(
+            _h: *mut c_void,
+            buf: *mut c_void,
+            cap: u32,
+            bytes_read: *mut u32,
+            ov: *mut WinOverlapped,
+        ) -> i32 {
+            match MODE.load(Ordering::Relaxed) {
+                0 => {
+                    unsafe { SetLastError(ERROR_IO_PENDING) };
+                    0
+                }
+                1 => {
+                    // Synchronous completion reusing the same OVERLAPPED with DualSense USB report (D-Pad Up = 0)
+                    let s = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, cap as usize) };
+                    s.fill(0);
+                    s[0] = 0x01;
+                    s[1] = 128;
+                    s[2] = 128;
+                    s[3] = 128;
+                    s[4] = 128;
+                    s[8] = 0x00; // D-Pad Up
+                    if !bytes_read.is_null() {
+                        unsafe { *bytes_read = 64 };
+                    }
+                    if !ov.is_null() {
+                        unsafe { (*ov).internal_high = 64 };
+                    }
+                    1
+                }
+                _ => {
+                    unsafe { SetLastError(ERROR_DEVICE_NOT_CONNECTED) };
+                    0
+                }
+            }
+        }
+
+        let prev_read = ORIG_READ_FILE.swap(fake_read_file as *const () as usize, Ordering::AcqRel);
+        let h_usb = 0x4567_8900usize as *mut c_void;
+        register_sony_hid_handle(h_usb as usize, SonyHidKind::DualSense);
+
+        let mut buf = [0u8; 64];
+        let mut ov = WinOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset_or_ptr: 0,
+            h_event: std::ptr::null_mut(),
+        };
+
+        // 1. Pending async read stashes OVERLAPPED entry.
+        MODE.store(0, Ordering::Relaxed);
+        assert_eq!(
+            unsafe { hook_read_file(h_usb, buf.as_mut_ptr().cast(), 64, std::ptr::null_mut(), &mut ov) },
+            0
+        );
+        assert_eq!(PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire), 1);
+
+        // 2. Reused OVERLAPPED completing synchronously purges stale pending entry cleanly!
+        MODE.store(1, Ordering::Relaxed);
+        let mut got = 0u32;
+        assert_eq!(
+            unsafe { hook_read_file(h_usb, buf.as_mut_ptr().cast(), 64, &mut got, &mut ov) },
+            1
+        );
+        assert_eq!(PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire), 0);
+
+        // 3. Re-stash pending async read, then simulate USB unplug (`ERROR_DEVICE_NOT_CONNECTED`):
+        //    stale entry must purge and `GetLastError()` must remain `ERROR_DEVICE_NOT_CONNECTED`!
+        MODE.store(0, Ordering::Relaxed);
+        assert_eq!(
+            unsafe { hook_read_file(h_usb, buf.as_mut_ptr().cast(), 64, std::ptr::null_mut(), &mut ov) },
+            0
+        );
+        assert_eq!(PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire), 1);
+
+        MODE.store(2, Ordering::Relaxed);
+        assert_eq!(
+            unsafe { hook_read_file(h_usb, buf.as_mut_ptr().cast(), 64, std::ptr::null_mut(), &mut ov) },
+            0
+        );
+        assert_eq!(unsafe { GetLastError() }, ERROR_DEVICE_NOT_CONNECTED);
+        assert_eq!(PENDING_HID_OVERLAPPED_COUNT.load(Ordering::Acquire), 0);
+
+        // Cleanup
+        unregister_sony_hid_handle(h_usb as usize);
+        ORIG_READ_FILE.store(prev_read, Ordering::Release);
+    }
+
+    #[test]
+    fn format_crash_breadcrumb_line_classifies_target_proxy_and_ext_cleanly() {
+        assert_eq!(std::mem::offset_of!(WinExceptionRecord, exception_code), 0x00);
+        assert_eq!(std::mem::offset_of!(WinExceptionRecord, exception_address), 0x10);
+        assert_eq!(std::mem::offset_of!(WinExceptionRecord, number_parameters), 0x18);
+        assert_eq!(std::mem::offset_of!(WinExceptionRecord, exception_information), 0x20);
+
+        let mut buf = [0u8; 256];
+        let t_base = 0x7FF8_0000_0000usize;
+        let p_base = 0x7FF9_1000_0000usize;
+
+        // 1. Fault inside target PE image
+        let n1 = format_crash_breadcrumb_line(
+            &mut buf,
+            EXCEPTION_ACCESS_VIOLATION,
+            t_base + 0x0012_3456,
+            0x0000_0000_0000_0028,
+            t_base,
+            0x0C00_0000,
+            p_base,
+            0x0045_0000,
+            None,
+        );
+        assert_eq!(
+            std::str::from_utf8(&buf[..n1]).unwrap(),
+            "[Menyoo Crash] exc=0xC0000005 rip=0x7FF800123456 (target+0x123456) addr=0x28\n"
+        );
+
+        // 2. Fault inside proxy dxgi.dll image
+        let n2 = format_crash_breadcrumb_line(
+            &mut buf,
+            EXCEPTION_ACCESS_VIOLATION,
+            p_base + 0x4_ABCD,
+            0xDEAD_BEEF,
+            t_base,
+            0x0C00_0000,
+            p_base,
+            0x0045_0000,
+            None,
+        );
+        assert_eq!(
+            std::str::from_utf8(&buf[..n2]).unwrap(),
+            "[Menyoo Crash] exc=0xC0000005 rip=0x7FF91004ABCD (proxy+0x4ABCD) addr=0xDEADBEEF\n"
+        );
+
+        // 3. Fault inside external module with resolved basename
+        let n3 = format_crash_breadcrumb_line(
+            &mut buf,
+            0xC000_001D,
+            0x7FFA_2000_1234,
+            0,
+            t_base,
+            0x0C00_0000,
+            p_base,
+            0x0045_0000,
+            Some(("d3d12core.dll", 0x7FFA_2000_0000)),
+        );
+        assert_eq!(
+            std::str::from_utf8(&buf[..n3]).unwrap(),
+            "[Menyoo Crash] exc=0xC000001D rip=0x7FFA20001234 (ext:d3d12core.dll+0x1234) addr=0x0\n"
+        );
+
+        // 4. Fault outside known modules + tiny buffer truncation safety
+        let n4 = format_crash_breadcrumb_line(
+            &mut buf,
+            EXCEPTION_ACCESS_VIOLATION,
+            0x1234_5678,
+            0x10,
+            t_base,
+            0x0C00_0000,
+            p_base,
+            0x0045_0000,
+            None,
+        );
+        assert_eq!(
+            std::str::from_utf8(&buf[..n4]).unwrap(),
+            "[Menyoo Crash] exc=0xC0000005 rip=0x12345678 (ext) addr=0x10\n"
+        );
+        let mut tiny = [0u8; 16];
+        let nt = format_crash_breadcrumb_line(&mut tiny, 0xC000_0005, 0x1, 0x2, 0, 0, 0, 0, None);
+        assert_eq!(nt, 16);
     }
 }
 

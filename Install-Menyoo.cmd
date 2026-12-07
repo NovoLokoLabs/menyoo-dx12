@@ -1,5 +1,5 @@
 @echo off
-title Menyoo DX12 — Universal Installer
+title Menyoo DX12 - Universal Installer
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install.ps1" -Interactive
 if errorlevel 1 (
     echo.

@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v3.1.5",
+    [string]$Version = "v3.1.7",
     [string]$OutDir = "",
     [string]$RvasPath = "",
     [string]$NamesPath = "",
@@ -208,7 +208,7 @@ if ($NamesPath) {
     $namesCount = 0
     try {
         $namesJson = $namesRaw | ConvertFrom-Json
-        foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos", "items", "locations")) {
+        foreach ($sec in @("peds", "vehicles", "weapons", "outfits", "animations", "wardrobe_items", "missions", "stats", "body_morphs", "tattoos", "items", "locations", "vehicle_mod_items")) {
             $obj = $namesJson.$sec
             if ($obj) {
                 if ($obj -is [System.Array]) {
@@ -264,7 +264,7 @@ EASIEST WAY (Automatic Installer):
 1. Unzip this entire folder anywhere on your PC.
 2. Double-click Install-Menyoo.cmd and press 1.
 3. Select the folder that contains your Windows DirectX 12 engine or game .exe
-   (NOT a game data folder, and NOT a desktop GUI launcher shortcut folder —
+   (NOT a game data folder, and NOT a desktop GUI launcher shortcut folder --
    if you pick a GUI launcher folder, Install-Menyoo.cmd auto-detects the
    real DirectX 12 engine folder and offers to install directly there!).
 

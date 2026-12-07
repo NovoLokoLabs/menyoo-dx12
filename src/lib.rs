@@ -62,6 +62,10 @@ static PROXY_MODE: AtomicBool = AtomicBool::new(false);
 static HOST_NOTES_PRESENT: AtomicBool = AtomicBool::new(false);
 static HOST_FEEDS_GAMEPAD: AtomicBool = AtomicBool::new(false);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// Lock-free closed-menu mouse-wheel capture for *Control*-style Telekinesis (`4..28 m` push/pull).
+/// Strictly `< 0.3 ns` / zero overhead when Telekinesis is OFF or idle (`false`).
+static TELEKINESIS_WHEEL_CAPTURE: AtomicBool = AtomicBool::new(false);
+static TELEKINESIS_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 /// Lock-free `WM_KEYDOWN(open_vk)` edge forwarded from `proxy_wndproc` on the swapchain `HWND`,
 /// ensuring `F7` toggles reliably even on `< 8 ms` taps or multi-window focus edge cases.
 static PENDING_WNDPROC_OPEN: AtomicBool = AtomicBool::new(false);
@@ -135,6 +139,25 @@ const PAD_ACTIVITY_STICK_WINMM: i32 = 16_384;
 const PAD_ACTIVITY_STICK_NORM: f32 = 0.50;
 const PAD_ACTIVITY_TRIGGER_U8: u8 = 48;
 const JOY_IDLE_RESCAN_MS: u64 = 250;
+const JOY_IDLE_RESCAN_CLOSED_MS: u64 = 1000;
+
+#[inline]
+const fn winmm_idle_rescan_ms(menu_open: bool) -> u64 {
+    if menu_open {
+        JOY_IDLE_RESCAN_MS
+    } else {
+        JOY_IDLE_RESCAN_CLOSED_MS
+    }
+}
+
+#[inline]
+const fn input_poll_sleep_ms(menu_open: bool, capture_active: bool) -> u64 {
+    if menu_open || capture_active {
+        8
+    } else {
+        16
+    }
+}
 const RAW_HID_STALE_MS: u64 = 500;
 const HOST_XINPUT_STALE_MS: u64 = 400;
 /// Active WinMM joystick/HID slot (`-1` = none), auto-detected controller family (`0=Xbox`, `1=PlayStation`, `2=Generic`),
@@ -381,6 +404,37 @@ pub fn notify_mouse_wheel(delta: i32) {
     push_mouse_wheel(delta);
 }
 
+/// Enables or disables closed-menu `WM_MOUSEWHEEL` capture while Telekinesis is actively levitating
+/// an entity. Automatically clears any pending wheel delta when disabling.
+#[inline]
+pub fn set_telekinesis_wheel_capture(active: bool) {
+    let prev = TELEKINESIS_WHEEL_CAPTURE.swap(active, Ordering::Release);
+    if !active && prev {
+        TELEKINESIS_WHEEL_DELTA.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Fast lock-free check (`< 0.3 ns` when OFF) used by `proxy_wndproc` / `RawInput` / SDL to capture
+/// mouse wheel exclusively while Menyoo is closed and Telekinesis is actively levitating a target.
+#[inline]
+pub fn telekinesis_wheel_capture_active() -> bool {
+    TELEKINESIS_WHEEL_CAPTURE.load(Ordering::Relaxed) && enabled() && !is_open()
+}
+
+/// Accumulates signed Win32 `WM_MOUSEWHEEL` detents (`±120` per notch) for Telekinesis push/pull.
+#[inline]
+pub fn notify_telekinesis_wheel(delta: i32) {
+    if delta != 0 && TELEKINESIS_WHEEL_CAPTURE.load(Ordering::Relaxed) {
+        TELEKINESIS_WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
+/// Atomically drains accumulated `WM_MOUSEWHEEL` delta (`±120` per notch) for Telekinesis distance.
+#[inline]
+pub fn take_telekinesis_wheel_delta() -> i32 {
+    TELEKINESIS_WHEEL_DELTA.swap(0, Ordering::AcqRel)
+}
+
 /// Records the active DirectX 12 swapchain `HWND` (or `0` on `WM_NCDESTROY`) so mouse hit-testing
 /// maps cursor coordinates cleanly on multi-monitor / mixed-DPI displays.
 pub fn set_swapchain_hwnd(hwnd: usize) {
@@ -417,6 +471,7 @@ pub fn notify_focus_lost() {
     PENDING_FOCUS_RESET.store(true, Ordering::Release);
     PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
     PENDING_WHEEL.store(0, Ordering::Relaxed);
+    set_telekinesis_wheel_capture(false);
     PENDING_WNDPROC_OPEN.store(false, Ordering::Release);
     PENDING_WNDPROC_RELOAD.store(false, Ordering::Release);
     PREV_MOUSE_CX.store(i32::MIN, Ordering::Relaxed);
@@ -445,6 +500,7 @@ fn reset_focus_input_state(clear_latches: bool) {
     PAD_PREV_OPEN.store(false, Ordering::Relaxed);
     PAD_TOGGLE_CHORD_ACTIVE.store(false, Ordering::Relaxed);
     PENDING_WHEEL.store(0, Ordering::Relaxed);
+    TELEKINESIS_WHEEL_DELTA.store(0, Ordering::Relaxed);
     PREV_MOUSE_CX.store(i32::MIN, Ordering::Relaxed);
     PREV_MOUSE_CY.store(i32::MIN, Ordering::Relaxed);
     BRIDGE.freecam_roll_input.store(0, Ordering::Relaxed);
@@ -2212,10 +2268,12 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
                 if sample.active {
                     return Some(sample);
                 }
-                // Current WinMM slot is idle: check other slots at 4 Hz (250 ms) to escape stale
-                // BT/USB slot-0 zombies or idle generic HID devices (e.g. analog keyboards / vJoy)!
+                // Current WinMM slot is idle: rescan other slots at 4 Hz (250 ms) while open,
+                // backing off to 1 Hz (1000 ms) while closed so analog keyboards / virtual joysticks
+                // never trigger 4 Hz × 15-slot WinMM driver scans during gameplay!
                 let last_probe = JOY_LAST_PROBE_MS.load(Ordering::Relaxed);
-                if now_ms.saturating_sub(last_probe) >= JOY_IDLE_RESCAN_MS {
+                let rescan_ms = winmm_idle_rescan_ms(BRIDGE.menu_open.load(Ordering::Relaxed));
+                if now_ms.saturating_sub(last_probe) >= rescan_ms {
                     JOY_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
                     let mut upgrade_ps: Option<(i32, bool, PadSample)> = None;
                     for slot in 0u32..16u32 {
@@ -2521,7 +2579,11 @@ fn ensure_input_thread() {
             .spawn(|| {
                 loop {
                     poll_keyboard_now();
-                    std::thread::sleep(Duration::from_millis(8));
+                    let sleep_ms = input_poll_sleep_ms(
+                        BRIDGE.menu_open.load(Ordering::Relaxed),
+                        full_keyboard_capture_active(),
+                    );
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
     });
@@ -4220,7 +4282,7 @@ mod tests {
         assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_AUTO_TP_WAYPOINT, 0);
         state.auto_tp_waypoint = false;
         state.sync_hook_loops();
-        check_live(&mut state, menu::SubmenuId::WeaponOptions, "Sniper + rifle + two handguns");
+        check_live(&mut state, menu::SubmenuId::WeaponOptions, "All-rounder: rifle + shotgun");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "Infinite Ammo");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "No Reload");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "One-Hit Kill");
@@ -5489,6 +5551,58 @@ mod tests {
         RAW_HID_PAD_LAST_MS.store(0, Ordering::Release);
 
         PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn v316_telekinesis_wheel_capture_accumulates_drains_and_clears_on_off_and_focus_loss() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        set_telekinesis_wheel_capture(false);
+        assert!(!telekinesis_wheel_capture_active());
+        // Ignored while capture is OFF (`0` overhead / zero stale delta)
+        notify_telekinesis_wheel(240);
+        assert_eq!(take_telekinesis_wheel_delta(), 0);
+
+        // Active capture accumulates multiple detents and drains atomically
+        set_telekinesis_wheel_capture(true);
+        assert!(telekinesis_wheel_capture_active());
+        notify_telekinesis_wheel(120);
+        notify_telekinesis_wheel(120);
+        notify_telekinesis_wheel(-60);
+        assert_eq!(take_telekinesis_wheel_delta(), 180);
+        assert_eq!(take_telekinesis_wheel_delta(), 0);
+
+        // Focus loss (`Alt+Tab`) clears BOTH capture active flag and pending delta so inactive
+        // hovered-window wheel events can never stay swallowed after Alt+Tab!
+        notify_telekinesis_wheel(360);
+        notify_focus_lost();
+        assert!(!telekinesis_wheel_capture_active());
+        assert_eq!(take_telekinesis_wheel_delta(), 0);
+
+        // Opening Menyoo immediately yields scroll control back to the menu (`!is_open()` guard)
+        set_telekinesis_wheel_capture(true);
+        assert!(telekinesis_wheel_capture_active());
+        with_state_mut(|s| s.open_menu());
+        assert!(!telekinesis_wheel_capture_active());
+        with_state_mut(|s| s.close_menu());
+        assert!(telekinesis_wheel_capture_active());
+
+        // Disabling capture clears pending delta & deactivates immediately
+        notify_telekinesis_wheel(-240);
+        set_telekinesis_wheel_capture(false);
+        assert!(!telekinesis_wheel_capture_active());
+        assert_eq!(take_telekinesis_wheel_delta(), 0);
+
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn v316_closed_menu_input_poll_and_winmm_cadence_backoff() {
+        assert_eq!(input_poll_sleep_ms(false, false), 16);
+        assert_eq!(input_poll_sleep_ms(true, false), 8);
+        assert_eq!(input_poll_sleep_ms(false, true), 8);
+        assert_eq!(winmm_idle_rescan_ms(false), 1000);
+        assert_eq!(winmm_idle_rescan_ms(true), 250);
     }
 }
 
