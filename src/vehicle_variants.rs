@@ -1,7 +1,7 @@
 //! Managed creation for exact native vehicle presets. Native signatures fail closed.
 use super::*;
-struct Slot { state: AtomicU32, entity: AtomicU64, identity: AtomicU32, warp: AtomicBool }
-impl Slot { const fn new()->Self { Self { state:AtomicU32::new(0),entity:AtomicU64::new(0),identity:AtomicU32::new(0),warp:AtomicBool::new(false) } } }
+struct Slot { state: AtomicU32, entity: AtomicU64, identity: AtomicU32, warp: AtomicBool, token:AtomicU32 }
+impl Slot { const fn new()->Self { Self { state:AtomicU32::new(0),entity:AtomicU64::new(0),identity:AtomicU32::new(0),warp:AtomicBool::new(false),token:AtomicU32::new(0) } } }
 static SLOTS: [Slot;32] = [const { Slot::new() };32];
 #[repr(C)]
 struct Capture { index: usize }
@@ -65,7 +65,7 @@ unsafe fn cleanup(base:u64,p:&mut Params) {
     p.0[0xcc..0xd0].fill(0);
     let b=u64::from_le_bytes(p.0[0xd0..0xd8].try_into().unwrap());if b!=0 {free(b)}
 }
-pub(super) fn start(base:u64,rvas:&RvaTable,hash:u64,preset:u32,warp:bool)->bool {
+pub(super) fn start(base:u64,rvas:&RvaTable,hash:u64,preset:u32,warp:bool,pin_token:&mut u32)->bool {
     if !available(base) {tracing::warn!("Native vehicle preset: engine signature mismatch");return false;}
     let Some(index)=definition_index(base,preset) else {tracing::warn!(preset,"Native vehicle preset definition unavailable");return false;};
     let model=resolve_model_id_any(base,rvas,hash);
@@ -103,6 +103,7 @@ pub(super) fn start(base:u64,rvas:&RvaTable,hash:u64,preset:u32,warp:bool)->bool
     let failure=Callback{data:&capture,invoke:failed,copy,destroy:noop};
     let options=Params([0;0x800]);
     let create:extern "system" fn(*const Callback,*const Callback,*mut u8,*const u8)->i32=unsafe {std::mem::transmute((base+7938224) as usize)};
+    slot.token.store(std::mem::take(pin_token),Ordering::Release);
     let job=create(&success,&failure,p.0.as_mut_ptr(),options.0.as_ptr());
     unsafe{cleanup(base,&mut p)};
     if job == -1 && slot.state.load(Ordering::Acquire)==1 {slot.state.store(3,Ordering::Release);}
@@ -122,8 +123,12 @@ pub(super) fn step(base:u64,rvas:&RvaTable) {
                 if warp {let _=warp_local_ped_into_vehicle_reliable(base,rvas,veh,0);}
                 tracing::info!(veh,"Native vehicle preset entity created; exact appearance requires visual verification");
             }
+            let mut token=slot.token.swap(0,Ordering::AcqRel);release_str_request(base,rvas,&mut token);
             slot.state.store(0,Ordering::Release);
-        } else if state==3 {tracing::warn!("Native vehicle preset creation failed");slot.state.store(0,Ordering::Release);}
+        } else if state==3 {
+            let mut token=slot.token.swap(0,Ordering::AcqRel);release_str_request(base,rvas,&mut token);
+            tracing::warn!("Native vehicle preset creation failed");slot.state.store(0,Ordering::Release);
+        }
     }
 }
 #[cfg(test)] mod tests {

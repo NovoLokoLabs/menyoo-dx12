@@ -70,10 +70,22 @@ const CHANNELS: u16 = 2;
 const CHUNK_FRAMES: usize = 512; // ~11.6 ms low-latency stereo slice
 const NUM_BUFFERS: usize = 4;
 const MAX_VOICES: usize = 8;
+/// Close the WinMM `waveOut` handle cleanly after 20 seconds of complete silence so idle gameplay
+/// carries zero active WinMM/MMCSS audio session overhead (reopens seamlessly on the next chime).
+const IDLE_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Subtle 0.72 ms fade-in ramp applied on the first chunk after a fresh `waveOutOpen` so even
+/// custom user `.wav` files with a non-zero initial sample never click or pop on lazy reopen.
+const REOPEN_FADE_FRAMES: usize = 32;
 
 static SOUND_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Master volume scaled 0..=100.
 static SOUND_VOLUME: AtomicU32 = AtomicU32::new(75);
+/// True strictly while a live WinMM `HWAVEOUT` handle is open on the mixer thread.
+static AUDIO_DEVICE_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn is_device_open() -> bool {
+    AUDIO_DEVICE_OPEN.load(Ordering::Relaxed)
+}
 
 pub fn set_enabled(on: bool) {
     SOUND_ENABLED.store(on, Ordering::Relaxed);
@@ -573,6 +585,56 @@ unsafe extern "system" {
     fn waveOutClose(hwo: HWAVEOUT) -> u32;
 }
 
+#[inline]
+fn apply_reopen_fade_in(mix: &mut [[f32; 2]; CHUNK_FRAMES]) {
+    let n = REOPEN_FADE_FRAMES.min(CHUNK_FRAMES);
+    for (i, frame) in mix.iter_mut().take(n).enumerate() {
+        let gain = (i as f32 + 1.0) / (n as f32);
+        frame[0] *= gain;
+        frame[1] *= gain;
+    }
+}
+
+fn close_wave_out_clean(
+    handle: &mut HWAVEOUT,
+    headers: &mut [Box<WaveHdr>],
+    prepared: &mut [bool; NUM_BUFFERS],
+) {
+    if handle.is_null() {
+        return;
+    }
+    // Tail-silence chunks (~23 ms of pure zeros) were already queued after the last active voice;
+    // wait briefly for every prepared buffer to finish playback (`WHDR_DONE`) so `waveOutClose`
+    // is 100% click/pop-free without cutting off any decaying envelope.
+    let mut all_done = true;
+    for _ in 0..24 {
+        all_done = headers
+            .iter()
+            .enumerate()
+            .all(|(i, h)| !prepared[i] || (h.dw_flags & WHDR_DONE) != 0);
+        if all_done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    // SAFETY: valid open `HWAVEOUT` handle owned exclusively by this mixer thread.
+    unsafe {
+        if !all_done {
+            let _ = waveOutReset(*handle);
+        }
+        for (i, hdr) in headers.iter_mut().enumerate() {
+            if prepared[i] {
+                let _ = waveOutUnprepareHeader(*handle, &mut **hdr, size_of::<WaveHdr>() as u32);
+                prepared[i] = false;
+            }
+            hdr.dw_flags = WHDR_DONE;
+        }
+        let _ = waveOutClose(*handle);
+    }
+    *handle = std::ptr::null_mut();
+    AUDIO_DEVICE_OPEN.store(false, Ordering::Release);
+}
+
 fn mixer_thread(engine: &'static AudioEngine) {
     let wfx = WaveFormatEx {
         format_tag: WAVE_FORMAT_PCM,
@@ -584,13 +646,10 @@ fn mixer_thread(engine: &'static AudioEngine) {
         cb_size: 0,
     };
 
+    // Lazy device open: keep `handle == null` until the first chime actually fires (zero audio
+    // session overhead on boot & after `IDLE_CLOSE_TIMEOUT` of silence!).
     let mut handle: HWAVEOUT = std::ptr::null_mut();
-    // SAFETY: standard waveOutOpen with valid PCM format descriptor.
-    let res = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &wfx, 0, 0, 0) };
-    if res != 0 || handle.is_null() {
-        tracing::warn!(code = res, "Menyoo audio: waveOutOpen unavailable (silent mode)");
-        return;
-    }
+    let mut open_warned = false;
 
     let mut pcm_bufs: Vec<Box<[i16; CHUNK_FRAMES * 2]>> = (0..NUM_BUFFERS)
         .map(|_| Box::new([0i16; CHUNK_FRAMES * 2]))
@@ -614,14 +673,54 @@ fn mixer_thread(engine: &'static AudioEngine) {
 
     let mut next_slot = 0usize;
     let mut tail_silence = 0u8;
+    let mut fresh_open = false;
 
     loop {
-        // Sleep completely when idle with 0% CPU usage.
+        // Sleep with 0% CPU when idle; if `waveOut` is open, release it cleanly after 20s idle.
         {
             let mut q = engine.queue.lock().unwrap_or_else(|e| e.into_inner());
             while q.voices.is_empty() && tail_silence == 0 {
-                q = engine.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                if handle.is_null() {
+                    q = engine.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                } else {
+                    let (next_q, wait_res) = engine
+                        .wake
+                        .wait_timeout(q, IDLE_CLOSE_TIMEOUT)
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = next_q;
+                    if wait_res.timed_out() && q.voices.is_empty() && tail_silence == 0 {
+                        drop(q);
+                        close_wave_out_clean(&mut handle, &mut headers, &mut prepared);
+                        next_slot = 0;
+                        fresh_open = false;
+                        q = engine.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                }
             }
+        }
+
+        // Lazily open `waveOut` on demand (and recover cleanly if an audio device connects later).
+        if handle.is_null() {
+            // SAFETY: standard `waveOutOpen` with valid PCM format descriptor.
+            let res = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &wfx, 0, 0, 0) };
+            if res != 0 || handle.is_null() {
+                handle = std::ptr::null_mut();
+                if !open_warned {
+                    open_warned = true;
+                    tracing::warn!(
+                        code = res,
+                        "Menyoo audio: waveOutOpen unavailable (silent mode until audio device available)"
+                    );
+                }
+                let mut q = engine.queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.voices.clear();
+                tail_silence = 0;
+                continue;
+            }
+            open_warned = false;
+            AUDIO_DEVICE_OPEN.store(true, Ordering::Release);
+            next_slot = 0;
+            fresh_open = true;
         }
 
         // Wait briefly for the ring slot to finish playback before refilling.
@@ -656,6 +755,11 @@ fn mixer_thread(engine: &'static AudioEngine) {
             !q.voices.is_empty()
         };
 
+        if fresh_open {
+            apply_reopen_fade_in(&mut mix);
+            fresh_open = false;
+        }
+
         if active_any {
             tail_silence = 2;
         } else {
@@ -683,10 +787,7 @@ fn mixer_thread(engine: &'static AudioEngine) {
     }
 
     #[allow(unreachable_code)]
-    unsafe {
-        let _ = waveOutReset(handle);
-        let _ = waveOutClose(handle);
-    }
+    close_wave_out_clean(&mut handle, &mut headers, &mut prepared);
 }
 
 #[cfg(test)]
@@ -712,5 +813,28 @@ mod tests {
                 .fold(0.0f32, |m, &v| m.max(v.abs()));
             assert!(peak > 0.05 && peak <= 1.0, "clip {i} peak out of range: {peak}");
         }
+    }
+
+    #[test]
+    fn reopen_fade_in_ramps_smoothly_and_preserves_steady_body() {
+        let mut mix = [[0.8f32, -0.6f32]; CHUNK_FRAMES];
+        apply_reopen_fade_in(&mut mix);
+        assert!(mix[0][0].abs() < 0.05 && mix[0][1].abs() < 0.05, "sample 0 starts near zero");
+        assert!(mix[REOPEN_FADE_FRAMES / 2][0] > mix[0][0], "ramp increases monotonically");
+        assert!((mix[REOPEN_FADE_FRAMES - 1][0] - 0.8).abs() < 1e-6);
+        assert!((mix[REOPEN_FADE_FRAMES][0] - 0.8).abs() < 1e-6);
+        assert!((mix[CHUNK_FRAMES - 1][1] + 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn close_wave_out_clean_is_noop_on_null_handle() {
+        let mut handle: HWAVEOUT = std::ptr::null_mut();
+        let mut headers: Vec<Box<WaveHdr>> = Vec::new();
+        let mut prepared = [false; NUM_BUFFERS];
+        close_wave_out_clean(&mut handle, &mut headers, &mut prepared);
+        assert!(handle.is_null());
+        assert_eq!(prepared, [false; NUM_BUFFERS]);
+        assert!(IDLE_CLOSE_TIMEOUT >= std::time::Duration::from_secs(10));
+        assert!((1..CHUNK_FRAMES).contains(&REOPEN_FADE_FRAMES));
     }
 }

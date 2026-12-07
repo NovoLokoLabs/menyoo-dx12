@@ -91,5 +91,6 @@
       "z": 0.0,
       "desc": "Placeholder world coordinate."
     }
-  ]
+  ],
+  "vehicle_mod_items": {}
 }

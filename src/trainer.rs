@@ -2180,6 +2180,36 @@ pub struct RvaTable {
     pub fn_destroy_vehicle_now: u64,
     pub fn_destroy_ped_deferred: u64,
     pub fn_delete_vehicle_helper: u64,
+    // Schema v36 (v3.1.6): Reversible Sky Color (`CTimeCycle`), Wind Speed/Dir (`CWind`),
+    // and 3 additional spawn-time ambient ped randomization callsites
+    pub wind_base_speed: u64,
+    pub wind_base_dir_deg: u64,
+    pub wind_gust_force: u64,
+    pub wind_speed_override: u64,
+    pub wind_speed_override_active: u64,
+    pub wind_dir_override_vec4: u64,
+    pub wind_dir_override_active: u64,
+    pub tc_keyframe_buf_a: u64,
+    pub tc_keyframe_buf_b: u64,
+    pub sky_rayleigh_rgb_off: u64,
+    pub sky_mie_scat_rgb_off: u64,
+    pub sky_tint1_rgb_off: u64,
+    pub sky_tint2_rgb_off: u64,
+    pub sky_tint3_rgb_off: u64,
+    pub sky_night1_rgb_off: u64,
+    pub sky_night2_rgb_off: u64,
+    pub sky_moon_rgb_off: u64,
+    pub sky_tc_apply_callsite: u64,
+    pub sky_tc_apply_orig_target: u64,
+    pub rainbo_ped_ambient_callsite_5: u64,
+    pub rainbo_ped_ambient_callsite_6: u64,
+    pub rainbo_ped_inline_callsite: u64,
+    pub rainbo_ped_inline_orig_target: u64,
+    pub fn_set_wind_speed: u64,
+    // Schema v37 functions (Native Mat34V / Metabolism Ped Height Scale Readback & Override)
+    pub fn_ped_get_scale_metab: u64,
+    pub fn_ped_set_scale_override: u64,
+    pub fn_ped_clear_scale_override: u64,
     /// Dynamic MetaVehicle mod category label -> hash pairs loaded from `veh_mod_categories`.
     pub veh_mod_categories: Vec<(String, u32)>,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
@@ -3548,6 +3578,50 @@ impl RvaTable {
         t.fn_destroy_vehicle_now = parse_json_hex(&text, "destroy_vehicle_now").unwrap_or(0);
         t.fn_destroy_ped_deferred = parse_json_hex(&text, "destroy_ped_deferred").unwrap_or(0);
         t.fn_delete_vehicle_helper = parse_json_hex(&text, "delete_vehicle_helper").unwrap_or(0);
+        // Schema v36 (v3.1.6): Sky Color (`CTimeCycle`), Wind Speed/Dir (`CWind`) & 3 extra ambient ped hooks
+        t.wind_base_speed = parse_json_hex(&text, "wind_base_speed").unwrap_or(0);
+        t.wind_base_dir_deg = parse_json_hex(&text, "wind_base_dir_deg").unwrap_or(0);
+        t.wind_gust_force = parse_json_hex(&text, "wind_gust_force").unwrap_or(0);
+        t.wind_speed_override = parse_json_hex(&text, "wind_speed_override").unwrap_or(0);
+        t.wind_speed_override_active =
+            parse_json_hex(&text, "wind_speed_override_active").unwrap_or(0);
+        t.wind_dir_override_vec4 = parse_json_hex(&text, "wind_dir_override_vec4").unwrap_or(0);
+        t.wind_dir_override_active =
+            parse_json_hex(&text, "wind_dir_override_active").unwrap_or(0);
+        t.tc_keyframe_buf_a = parse_json_hex(&text, "tc_keyframe_buf_a").unwrap_or(0);
+        t.tc_keyframe_buf_b = parse_json_hex(&text, "tc_keyframe_buf_b").unwrap_or(0);
+        t.sky_rayleigh_rgb_off = parse_json_hex(&text, "sky_rayleigh_rgb_off").unwrap_or(0);
+        t.sky_mie_scat_rgb_off = parse_json_hex(&text, "sky_mie_scat_rgb_off").unwrap_or(0);
+        t.sky_tint1_rgb_off = parse_json_hex(&text, "sky_tint1_rgb_off").unwrap_or(0);
+        t.sky_tint2_rgb_off = parse_json_hex(&text, "sky_tint2_rgb_off").unwrap_or(0);
+        t.sky_tint3_rgb_off = parse_json_hex(&text, "sky_tint3_rgb_off").unwrap_or(0);
+        t.sky_night1_rgb_off = parse_json_hex(&text, "sky_night1_rgb_off").unwrap_or(0);
+        t.sky_night2_rgb_off = parse_json_hex(&text, "sky_night2_rgb_off").unwrap_or(0);
+        t.sky_moon_rgb_off = parse_json_hex(&text, "sky_moon_rgb_off").unwrap_or(0);
+        t.sky_tc_apply_callsite = parse_json_hex(&text, "sky_tc_apply_callsite").unwrap_or(0);
+        t.sky_tc_apply_orig_target =
+            parse_json_hex(&text, "sky_tc_apply_orig_target").unwrap_or(0);
+        t.rainbo_ped_ambient_callsite_5 =
+            parse_json_hex(&text, "rainbo_ped_ambient_callsite_5").unwrap_or(0);
+        t.rainbo_ped_ambient_callsite_6 =
+            parse_json_hex(&text, "rainbo_ped_ambient_callsite_6").unwrap_or(0);
+        t.rainbo_ped_inline_callsite =
+            parse_json_hex(&text, "rainbo_ped_inline_callsite").unwrap_or(0);
+        t.rainbo_ped_inline_orig_target =
+            parse_json_hex(&text, "rainbo_ped_inline_orig_target").unwrap_or(0);
+        t.fn_set_wind_speed = parse_json_hex(&text, "set_wind_speed")
+            .or_else(|| parse_json_hex(&text, "fn_set_wind_speed"))
+            .unwrap_or(0);
+        // Schema v37 functions (Native Ped Height Scale Readback & Override)
+        t.fn_ped_get_scale_metab = parse_json_hex(&text, "ped_get_scale_metab")
+            .or_else(|| parse_json_hex(&text, "fn_ped_get_scale_metab"))
+            .unwrap_or(0);
+        t.fn_ped_set_scale_override = parse_json_hex(&text, "ped_set_scale_override")
+            .or_else(|| parse_json_hex(&text, "fn_ped_set_scale_override"))
+            .unwrap_or(0);
+        t.fn_ped_clear_scale_override = parse_json_hex(&text, "ped_clear_scale_override")
+            .or_else(|| parse_json_hex(&text, "fn_ped_clear_scale_override"))
+            .unwrap_or(0);
         t.veh_mod_categories = parse_veh_mod_categories(&text);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
@@ -4632,6 +4706,33 @@ impl RvaTable {
             self.fn_destroy_vehicle_now,
             self.fn_destroy_ped_deferred,
             self.fn_delete_vehicle_helper,
+            self.wind_base_speed,
+            self.wind_base_dir_deg,
+            self.wind_gust_force,
+            self.wind_speed_override,
+            self.wind_speed_override_active,
+            self.wind_dir_override_vec4,
+            self.wind_dir_override_active,
+            self.tc_keyframe_buf_a,
+            self.tc_keyframe_buf_b,
+            self.sky_rayleigh_rgb_off,
+            self.sky_mie_scat_rgb_off,
+            self.sky_tint1_rgb_off,
+            self.sky_tint2_rgb_off,
+            self.sky_tint3_rgb_off,
+            self.sky_night1_rgb_off,
+            self.sky_night2_rgb_off,
+            self.sky_moon_rgb_off,
+            self.sky_tc_apply_callsite,
+            self.sky_tc_apply_orig_target,
+            self.rainbo_ped_ambient_callsite_5,
+            self.rainbo_ped_ambient_callsite_6,
+            self.rainbo_ped_inline_callsite,
+            self.rainbo_ped_inline_orig_target,
+            self.fn_set_wind_speed,
+            self.fn_ped_get_scale_metab,
+            self.fn_ped_set_scale_override,
+            self.fn_ped_clear_scale_override,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -12579,5 +12680,104 @@ mod tests {
         assert!(!axes.muscle_ids.contains(&0xAA01));
         assert_eq!(axes.fat_ids, vec![0xCC01]);
         assert_eq!(axes.all_ids.len(), 7);
+    }
+
+    #[test]
+    fn v316_schema_v36_sky_wind_and_rainbo_ped_rvas() {
+        let json = r#"{
+            "schema_version": 36,
+            "globals": {
+                "wind_base_speed": "0x01010010",
+                "wind_base_dir_deg": "0x01010014",
+                "wind_gust_force": "0x01010018",
+                "wind_speed_override": "0x01010020",
+                "wind_speed_override_active": "0x01010028",
+                "wind_dir_override_vec4": "0x01010030",
+                "wind_dir_override_active": "0x01010040",
+                "tc_keyframe_buf_a": "0x01020000",
+                "tc_keyframe_buf_b": "0x01021700"
+            },
+            "offsets": {
+                "sky_rayleigh_rgb_off": "0x0100",
+                "sky_mie_scat_rgb_off": "0x0110",
+                "sky_tint1_rgb_off": "0x0120",
+                "sky_tint2_rgb_off": "0x0130",
+                "sky_tint3_rgb_off": "0x0140",
+                "sky_night1_rgb_off": "0x0150",
+                "sky_night2_rgb_off": "0x0160",
+                "sky_moon_rgb_off": "0x0170"
+            },
+            "hooks": {
+                "sky_tc_apply_callsite": "0x01030000",
+                "sky_tc_apply_orig_target": "0x01030100",
+                "rainbo_ped_ambient_callsite_5": "0x01030200",
+                "rainbo_ped_ambient_callsite_6": "0x01030300",
+                "rainbo_ped_inline_callsite": "0x01030400",
+                "rainbo_ped_inline_orig_target": "0x01030500"
+            },
+            "functions": {
+                "set_wind_speed": "0x01040000"
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v36_rva_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir v36 test");
+        std::fs::write(dir.join("rvas.json"), "{}").expect("write empty rvas.json");
+        let base_count = RvaTable::load(&dir).populated_count();
+        std::fs::write(dir.join("rvas.json"), json).expect("write rvas.json");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(t.wind_base_speed, 0x0101_0010);
+        assert_eq!(t.wind_dir_override_active, 0x0101_0040);
+        assert_eq!(t.tc_keyframe_buf_a, 0x0102_0000);
+        assert_eq!(t.tc_keyframe_buf_b, 0x0102_1700);
+        assert_eq!(t.sky_rayleigh_rgb_off, 0x0100);
+        assert_eq!(t.sky_moon_rgb_off, 0x0170);
+        assert_eq!(t.sky_tc_apply_callsite, 0x0103_0000);
+        assert_eq!(t.sky_tc_apply_orig_target, 0x0103_0100);
+        assert_eq!(t.rainbo_ped_ambient_callsite_5, 0x0103_0200);
+        assert_eq!(t.rainbo_ped_ambient_callsite_6, 0x0103_0300);
+        assert_eq!(t.rainbo_ped_inline_callsite, 0x0103_0400);
+        assert_eq!(t.rainbo_ped_inline_orig_target, 0x0103_0500);
+        assert_eq!(t.fn_set_wind_speed, 0x0104_0000);
+        assert_eq!(t.populated_count(), base_count + 24);
+    }
+
+    #[test]
+    fn v317_schema_v37_native_height_scale_rvas() {
+        let json = r#"{
+            "schema_version": 37,
+            "functions": {
+                "ped_get_scale_metab": "0x01050010",
+                "ped_set_scale_override": "0x01050020",
+                "ped_clear_scale_override": "0x01050030"
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_v37_rva_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir v37 test");
+        std::fs::write(dir.join("rvas.json"), "{}").expect("write empty rvas.json");
+        let base_count = RvaTable::load(&dir).populated_count();
+        std::fs::write(dir.join("rvas.json"), json).expect("write rvas.json");
+        let t = RvaTable::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(t.fn_ped_get_scale_metab, 0x0105_0010);
+        assert_eq!(t.fn_ped_set_scale_override, 0x0105_0020);
+        assert_eq!(t.fn_ped_clear_scale_override, 0x0105_0030);
+        assert_eq!(t.populated_count(), base_count + 3);
     }
 }

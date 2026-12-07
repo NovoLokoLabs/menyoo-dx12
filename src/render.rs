@@ -3288,66 +3288,31 @@ impl MenyooRenderer {
                 self.canvas
                     .draw_titlebox_glare(menu_x, hy, menu_w, banner_h, phase);
             }
-            // `AddTitle` (`Menu.cpp` lines 1141-1173): Pricedown, scale 0.75 / 0.62 / 0.51 by
-            // title length, thin black `SET_TEXT_OUTLINE()` when the title colour is white.
-            // Sizes are in Impact units; real Pricedown is scaled up to the same cap height.
-            let title_chars = title.chars().count();
-            let mut title_px = if title_chars < 15 {
-                41
-            } else if title_chars < 19 {
-                34
-            } else if title_chars < 23 {
-                28
-            } else {
-                23
-            };
-            let max_title_w = menu_w - 68;
-            let (mut tw, mut th) = self.text.measure(&title, cfg.font_title, title_px, true);
-            while tw > max_title_w && title_px > 16 {
-                title_px -= 2;
-                let (nw, nh) = self.text.measure(&title, cfg.font_title, title_px, true);
-                tw = nw;
-                th = nh;
-            }
-            let title_shown = if tw > max_title_w {
-                let fitted = fit_text_ellipsis(
-                    &mut self.text,
-                    &title,
-                    cfg.font_title,
-                    title_px,
-                    true,
-                    max_title_w,
-                );
-                let (nw, nh) = self.text.measure(&fitted, cfg.font_title, title_px, true);
-                tw = nw;
-                th = nh;
-                fitted
-            } else {
-                title.into_owned()
-            };
-            // Reserve 54px on the right for the clickable animated Magnifying Glass Search Button.
-            let title_right_limit = menu_x + menu_w - 54;
-            let tx = if cfg.centre_title {
-                (menu_x + (menu_w - tw) / 2)
-                    .min(title_right_limit - tw)
-                    .max(menu_x + 12)
-            } else {
-                menu_x + 12
-            };
+            let (search_bx, _, _, _) = state.header_search_button_rect_for(visible_rows);
+            let title_lay = layout_header_title(
+                &mut self.text,
+                &title,
+                cfg.font_title,
+                menu_x,
+                menu_w,
+                cfg.centre_title,
+                search_bx,
+                false,
+            );
             // Menyoo anchors the title a little below the box's middle (`y = 0.1 + offset`).
-            let ty = hy + (banner_h - th) / 2 + 3;
+            let ty = hy + (banner_h - title_lay.th) / 2 + 3;
             let outline = if cfg.titletext.r > 240 && cfg.titletext.g > 240 && cfg.titletext.b > 240 {
-                Some((Rgba::new(0, 0, 0, 235), if title_px >= 34 { 2 } else { 1 }))
+                Some((Rgba::new(0, 0, 0, 235), if title_lay.px >= 34 { 2 } else { 1 }))
             } else {
                 None
             };
             self.text.draw(
                 &mut self.canvas,
-                &title_shown,
-                tx,
+                &title_lay.text,
+                title_lay.tx,
                 ty,
                 cfg.font_title,
-                title_px,
+                title_lay.px,
                 true,
                 cfg.titletext,
                 outline,
@@ -3356,7 +3321,17 @@ impl MenyooRenderer {
         };
 
         // Clickable animated Magnifying Glass Search Button inside Classic header banner!
-        self.draw_header_search_button(state, visible_rows, cfg.accent, false, now);
+        self.draw_header_search_button(
+            state,
+            visible_rows,
+            menu_x,
+            menu_w,
+            header_y,
+            banner_h,
+            cfg.accent,
+            false,
+            now,
+        );
 
         // --- OPTIONS BACKGROUND (`CommonMenu/Gradient_Bgd`) ---
         let list_h = (visible_rows as i32) * row_h;
@@ -3666,11 +3641,14 @@ impl MenyooRenderer {
             && let Some(sel) = selected_item
             && !sel.description.is_empty()
         {
-            let desc_y = footer_y + footer_h + 4;
             let max_desc_w = menu_w - 20;
             let desc_tr = crate::i18n::tr(&sel.description);
             let lines = wrap_text(&mut self.text, &desc_tr, MenuFont::Arial, 15, max_desc_w);
             let desc_h = 12 + (lines.len() as i32) * 18;
+            let mut desc_y = footer_y + footer_h + 4;
+            if desc_y + desc_h > CANVAS_H as i32 - 8 {
+                desc_y = (header_y - desc_h - 6).max(8);
+            }
             self.canvas
                 .fill_rect(menu_x, desc_y, menu_w, desc_h, Rgba::new(0, 0, 0, 195));
             self.canvas
@@ -3933,57 +3911,27 @@ impl MenyooRenderer {
                 .draw_titlebox_glare_rounded(menu_x, header_y, menu_w, banner_h, card_r, card_r, phase);
         }
 
-        // Crisp title text (auto-fit horizontally so long titles never clip).
+        // Crisp title text (auto-fit horizontally & balanced inside usable header span
+        // so long titles NEVER collide with the top-right Magnifying Glass Search Button).
         let raw_title = state.current_title();
         let title = crate::i18n::tr(&raw_title);
-        let title_chars = title.chars().count();
-        let mut title_px = if title_chars < 13 {
-            42
-        } else if title_chars < 17 {
-            35
-        } else if title_chars < 22 {
-            28
-        } else {
-            23
-        };
-        // Reserve 54px right padding so long titles NEVER collide with the header search button.
-        let max_title_w = menu_w - 70;
-        let (mut tw, mut th) = self.text.measure(&title, cfg.font_title, title_px, true);
-        while tw > max_title_w && title_px > 18 {
-            title_px -= 2;
-            let (nw, nh) = self.text.measure(&title, cfg.font_title, title_px, true);
-            tw = nw;
-            th = nh;
-        }
-        let title_shown = if tw > max_title_w {
-            let fitted = fit_text_ellipsis(
-                &mut self.text,
-                &title,
-                cfg.font_title,
-                title_px,
-                true,
-                max_title_w,
-            );
-            let (nw, nh) = self.text.measure(&fitted, cfg.font_title, title_px, true);
-            tw = nw;
-            th = nh;
-            fitted
-        } else {
-            title.into_owned()
-        };
-        let title_right_limit = menu_x + menu_w - 54;
-        let tx = if cfg.centre_title {
-            (menu_x + (menu_w - tw) / 2)
-                .min(title_right_limit - tw)
-                .max(menu_x + 14)
-        } else {
-            menu_x + 16
-        };
+        let (search_bx, _, _, _) = state.header_search_button_rect_for(visible_rows);
+        let title_lay = layout_header_title(
+            &mut self.text,
+            &title,
+            cfg.font_title,
+            menu_x,
+            menu_w,
+            cfg.centre_title,
+            search_bx,
+            true,
+        );
+        let title_right_limit = search_bx - 10;
         let title_shift_y = if shop_sub_badge.is_some() { -6 } else { 2 };
-        let ty = header_y + (banner_h - th) / 2 + title_shift_y;
+        let ty = header_y + (banner_h - title_lay.th) / 2 + title_shift_y;
         let head_luma = 0.5 * (color_luma(pal.head_top) + color_luma(pal.head_bot));
         let title_outline = if color_luma(cfg.titletext) > 160.0 {
-            Some((Rgba::new(4, 14, 26, 235), if title_px >= 34 { 2 } else { 1 }))
+            Some((Rgba::new(4, 14, 26, 235), if title_lay.px >= 34 { 2 } else { 1 }))
         } else if head_luma < 80.0 {
             Some((Rgba::new(0, 0, 0, 200), 1))
         } else {
@@ -3991,11 +3939,11 @@ impl MenyooRenderer {
         };
         self.text.draw(
             &mut self.canvas,
-            &title_shown,
-            tx,
+            &title_lay.text,
+            title_lay.tx,
             ty,
             cfg.font_title,
-            title_px,
+            title_lay.px,
             true,
             cfg.titletext,
             title_outline,
@@ -4008,14 +3956,20 @@ impl MenyooRenderer {
                 MenuFont::Arial,
                 11,
                 true,
-                (menu_w - 96).max(80),
+                (title_right_limit - (menu_x + 14) - 24).max(80),
             );
             let (sw, sh) = self.text.measure(&sub_lbl, MenuFont::Arial, 11, true);
             let pill_w = sw + 18;
             let pill_h = (sh + 4).max(16);
-            let px = (menu_x + (menu_w - pill_w) / 2)
-                .min(title_right_limit - pill_w)
-                .max(menu_x + 14);
+            let usable_w = (title_right_limit - (menu_x + 14)).max(pill_w);
+            let full_px = menu_x + (menu_w - pill_w) / 2;
+            let px = if full_px + pill_w <= search_bx - 18 && full_px >= menu_x + 14 {
+                full_px
+            } else {
+                (menu_x + 14 + (usable_w - pill_w) / 2)
+                    .min(title_right_limit - pill_w)
+                    .max(menu_x + 14)
+            };
             let py = header_y + banner_h - pill_h - 6;
             self.canvas
                 .fill_rounded_rect(px, py, pill_w, pill_h, (pill_h as f32) * 0.5, Rgba::new(6, 12, 24, 155));
@@ -4033,7 +3987,17 @@ impl MenyooRenderer {
         }
 
         // Clickable animated Magnifying Glass Search Button inside Modern header banner!
-        self.draw_header_search_button(state, visible_rows, pal.border, true, now);
+        self.draw_header_search_button(
+            state,
+            visible_rows,
+            menu_x,
+            menu_w,
+            header_y,
+            banner_h,
+            pal.border,
+            true,
+            now,
+        );
 
         // 4. Scroll window & option rows.
         let cur_1 = state.current_op + 1;
@@ -4422,11 +4386,14 @@ impl MenyooRenderer {
             && let Some(sel) = selected_item
             && !sel.description.is_empty()
         {
-            let desc_y = footer_y + footer_h + 8;
             let max_desc_w = menu_w - 30;
             let desc_tr = crate::i18n::tr(&sel.description);
             let lines = wrap_text(&mut self.text, &desc_tr, MenuFont::Arial, 15, max_desc_w);
             let desc_h = 16 + (lines.len() as i32) * 19;
+            let mut desc_y = footer_y + footer_h + 8;
+            if desc_y + desc_h > CANVAS_H as i32 - 8 {
+                desc_y = (header_y - desc_h - 8).max(8);
+            }
             self.canvas
                 .draw_soft_shadow(menu_x, desc_y, menu_w, desc_h, 10.0, 0, 6, 12.0, 120);
             self.canvas
@@ -4521,6 +4488,10 @@ impl MenyooRenderer {
         &mut self,
         state: &MenyooState,
         visible_rows: usize,
+        menu_x: i32,
+        menu_w: i32,
+        header_y: i32,
+        banner_h: i32,
         accent: Rgba,
         is_modern: bool,
         now: Instant,
@@ -4708,19 +4679,27 @@ impl MenyooRenderer {
             }
         }
 
-        // 5. Smooth hover `"Ctrl+F"` badge sliding cleanly below the icon (inside header banner!).
+        // 5. Smooth hover `"Ctrl+F"` badge sliding cleanly below the icon (clamped strictly inside header banner!).
         if hover_t > 0.15 {
             let fade = ((hover_t - 0.15) / 0.85).clamp(0.0, 1.0);
             let lbl = "Ctrl+F";
             let (tw, th) = self.text.measure(lbl, MenuFont::Caps, 10, true);
-            let pill_w = tw + 12;
-            let pill_h = (th + 4).max(16);
-            let pill_x = (bx + bw - pill_w).max(bx - 16);
-            let slide_y = ((1.0 - fade) * 4.0).round() as i32;
-            let pill_y = by + bh + 3 - slide_y;
-            let bg_a = (205.0 * fade) as u8;
-            let rim_a = (195.0 * fade) as u8;
-            let txt_a = (248.0 * fade) as u8;
+            let (pill_x, pill_y, pill_w, pill_h) = compute_search_hover_pill_rect(
+                bx,
+                by,
+                bw,
+                bh,
+                menu_x,
+                menu_w,
+                header_y,
+                banner_h,
+                tw,
+                th,
+                fade,
+            );
+            let bg_a = (224.0 * fade) as u8;
+            let rim_a = (205.0 * fade) as u8;
+            let txt_a = (250.0 * fade) as u8;
             self.canvas.fill_rounded_rect(
                 pill_x,
                 pill_y,
@@ -6589,7 +6568,126 @@ fn fit_text_ellipsis(
     best
 }
 
-/// Word-wraps `text` into at most 2 clean lines fitting within `max_w` pixels.
+/// Computed horizontal placement and fitted text for a Modern or Classic header title.
+#[derive(Clone, Debug)]
+struct HeaderTitleLayout {
+    tx: i32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    tw: i32,
+    th: i32,
+    px: i32,
+    text: String,
+}
+
+/// Computes balanced, non-overlapping header title size, ellipsis fit, and `x` anchor so
+/// medium and long titles in any language stay cleanly clear of the top-right Search Button.
+fn layout_header_title(
+    text_rast: &mut TextRasterizer,
+    title: &str,
+    font: MenuFont,
+    menu_x: i32,
+    menu_w: i32,
+    centre: bool,
+    search_btn_x: i32,
+    is_modern: bool,
+) -> HeaderTitleLayout {
+    let left_pad = if is_modern {
+        if centre { 14 } else { 16 }
+    } else {
+        12
+    };
+    let title_right_limit = (search_btn_x - 10).min(menu_x + menu_w - 54);
+    let max_title_w = (title_right_limit - (menu_x + left_pad)).max(80);
+    let title_chars = title.chars().count();
+    let mut title_px = if is_modern {
+        if title_chars < 13 {
+            42
+        } else if title_chars < 17 {
+            35
+        } else if title_chars < 22 {
+            28
+        } else {
+            23
+        }
+    } else if title_chars < 15 {
+        41
+    } else if title_chars < 19 {
+        34
+    } else if title_chars < 23 {
+        28
+    } else {
+        23
+    };
+    let (mut tw, mut th) = text_rast.measure(title, font, title_px, true);
+    while tw > max_title_w && title_px > 16 {
+        title_px -= 2;
+        let (nw, nh) = text_rast.measure(title, font, title_px, true);
+        tw = nw;
+        th = nh;
+    }
+    let text = if tw > max_title_w {
+        let fitted = fit_text_ellipsis(text_rast, title, font, title_px, true, max_title_w);
+        let (nw, nh) = text_rast.measure(&fitted, font, title_px, true);
+        tw = nw;
+        th = nh;
+        fitted
+    } else {
+        title.to_owned()
+    };
+    let tx = if centre {
+        let full_cx = menu_x + (menu_w - tw) / 2;
+        // Short titles stay optically centered in the full banner; medium/long titles
+        // center cleanly within `[menu_x + left_pad .. title_right_limit]` so they never
+        // crowd the circular Search Button on the right.
+        if full_cx >= menu_x + left_pad && full_cx + tw <= search_btn_x - 18 {
+            full_cx
+        } else {
+            let usable_w = (title_right_limit - (menu_x + left_pad)).max(tw);
+            (menu_x + left_pad + (usable_w - tw) / 2)
+                .min(title_right_limit - tw)
+                .max(menu_x + left_pad)
+        }
+    } else {
+        menu_x + if is_modern { 16 } else { 12 }
+    };
+    HeaderTitleLayout {
+        tx,
+        tw,
+        th,
+        px: title_px,
+        text,
+    }
+}
+
+/// Computes the hover `"Ctrl+F"` pill rect clamped strictly inside the header banner bounds.
+fn compute_search_hover_pill_rect(
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+    menu_x: i32,
+    menu_w: i32,
+    header_y: i32,
+    banner_h: i32,
+    tw: i32,
+    th: i32,
+    fade: f32,
+) -> (i32, i32, i32, i32) {
+    let pill_w = tw + 12;
+    let pill_h = (th + 4).max(16);
+    let min_x = menu_x + 6;
+    let max_x = (menu_x + menu_w - pill_w - 6).max(min_x);
+    let centered_x = bx + (bw - pill_w) / 2;
+    let pill_x = centered_x.clamp(min_x, max_x);
+    let slide_y = ((1.0 - fade) * 4.0).round() as i32;
+    let min_y = header_y + 2;
+    let max_y = (header_y + banner_h - pill_h - 3).max(min_y);
+    let pill_y = (by + bh + 3 - slide_y).clamp(min_y, max_y);
+    (pill_x, pill_y, pill_w, pill_h)
+}
+
+/// Word-wraps `text` into at most 2 clean lines fitting within `max_w` pixels,
+/// guaranteeing an explicit `"..."` ellipsis on line 2 whenever words overflow.
 fn wrap_text(
     text_rast: &mut TextRasterizer,
     text: &str,
@@ -6602,6 +6700,7 @@ fn wrap_text(
     }
     let mut lines = Vec::with_capacity(2);
     let mut cur = String::new();
+    let mut overflowed = false;
     for word in text.split_whitespace() {
         let candidate = if cur.is_empty() {
             word.to_owned()
@@ -6612,6 +6711,7 @@ fn wrap_text(
             lines.push(cur);
             cur = word.to_owned();
             if lines.len() == 2 {
+                overflowed = true;
                 break;
             }
         } else {
@@ -6620,6 +6720,15 @@ fn wrap_text(
     }
     if lines.len() < 2 && !cur.is_empty() {
         lines.push(cur);
+    }
+    if overflowed && let Some(last) = lines.last_mut() {
+        let trimmed = last.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '.'));
+        let with_dots = format!("{trimmed}...");
+        if text_rast.measure(&with_dots, style, px_h, false).0 <= max_w {
+            *last = with_dots;
+        } else {
+            *last = fit_text_ellipsis(text_rast, &with_dots, style, px_h, false, max_w);
+        }
     }
     for line in &mut lines {
         if text_rast.measure(line, style, px_h, false).0 > max_w {
@@ -7408,5 +7517,103 @@ mod tests {
             let r = renderer.last_upload_rect().expect("animated button rect");
             assert!(r[0] < r[2] && r[2] <= CANVAS_W && r[1] < r[3] && r[3] <= CANVAS_H);
         }
+    }
+
+    #[test]
+    fn v317_header_search_no_overlap_and_footer_two_line_ellipsis_all_langs() {
+        let _guard = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _i18n_guard = crate::i18n::test_lock();
+        let lang_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
+        crate::i18n::init_languages(&lang_dir, "en");
+
+        let mut text_rast = TextRasterizer::new();
+        let menu_x = 115i32;
+        let menu_w = 384i32;
+        let search_bx = menu_x + menu_w - 46;
+        let long_titles = [
+            "Online (P2P Co-Op) [EXPERIMENTAL]",
+            "VIP Nightlife & Party Hub",
+            "First-Person & Camera",
+            "Inventory & Consumables",
+            "Body, Fat & Muscle",
+            "Body, Nutrition & Profiles",
+            "Weather Options",
+            "Menyoo Customs",
+            "Cash & Bank",
+        ];
+        let long_descs = [
+            "Raises early-chapter cash caps to $2B natively so added money updates the HUD, Phone Banking App, and spends cleanly in every shop and garage without rollback!",
+            "Aumenta os limites iniciais de dinheiro para $2B nativamente para que o dinheiro adicionado atualize o HUD e funcione em todas as lojas sem falhar!",
+            "Augmente nativement les plafonds d'argent initiaux à 2 Md $ afin que l'argent ajouté mette à jour le HUD et puisse être dépensé dans toutes les boutiques sans erreur !",
+            "Aumenta de forma nativa los topes iniciales de dinero a $2B para que el dinero añadido actualice el HUD y se pueda gastar en todas las tiendas sin problemas!",
+        ];
+
+        for lang in ["en", "pt-BR", "fr-FR", "es-ES"] {
+            crate::i18n::set_language(lang);
+            for modern in [true, false] {
+                let left_pad = if modern { 14 } else { 12 };
+                let banner_h = if modern { 84 } else { 90 };
+                let header_y = 80i32;
+                let by = header_y + (banner_h - 34) / 2;
+                let (ctw, cth) = text_rast.measure("Ctrl+F", MenuFont::Caps, 10, true);
+                let (px, py, pw, ph) = compute_search_hover_pill_rect(
+                    search_bx, by, 34, 34, menu_x, menu_w, header_y, banner_h, ctw, cth, 1.0,
+                );
+                assert!(px >= menu_x + 6 && px + pw <= menu_x + menu_w - 6, "Ctrl+F pill horizontal bounds ({lang}, modern={modern})");
+                assert!(py >= header_y + 2 && py + ph <= header_y + banner_h - 3, "Ctrl+F pill vertical bounds ({lang}, modern={modern})");
+
+                for raw_title in long_titles {
+                    let tr_title = crate::i18n::tr(raw_title);
+                    for centre in [true, false] {
+                        let lay = layout_header_title(
+                            &mut text_rast,
+                            &tr_title,
+                            MenuFont::Pricedown,
+                            menu_x,
+                            menu_w,
+                            centre,
+                            search_bx,
+                            modern,
+                        );
+                        assert!(
+                            lay.tx >= menu_x + left_pad,
+                            "title {tr_title:?} ({lang}, modern={modern}, centre={centre}) crossed left padding"
+                        );
+                        assert!(
+                            lay.tx + lay.tw <= search_bx - 10,
+                            "title {tr_title:?} ({lang}, modern={modern}, centre={centre}) collided with search button: end={} > limit={}",
+                            lay.tx + lay.tw,
+                            search_bx - 10
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify strict 2-line max + width fit + explicit `"..."` on overflow across all 4 languages!
+        for max_desc_w in [menu_w - 30, menu_w - 20] {
+            for desc in long_descs {
+                let lines = wrap_text(&mut text_rast, desc, MenuFont::Arial, 15, max_desc_w);
+                assert!(lines.len() <= 2, "desc wrapped past 2 lines: {lines:?}");
+                assert_eq!(lines.len(), 2, "long desc expected 2 wrapped lines: {lines:?}");
+                assert!(
+                    lines[1].ends_with("..."),
+                    "overflowed 2-line footer description must end with ellipsis: {:?}",
+                    lines[1]
+                );
+                for line in &lines {
+                    let w = text_rast.measure(line, MenuFont::Arial, 15, false).0;
+                    assert!(
+                        w <= max_desc_w,
+                        "wrapped footer line exceeded max_desc_w ({w} > {max_desc_w}): {line:?}"
+                    );
+                }
+            }
+        }
+
+        // Restore English for subsequent tests.
+        crate::i18n::set_language("en");
     }
 }

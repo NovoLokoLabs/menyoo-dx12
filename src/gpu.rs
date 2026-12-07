@@ -89,6 +89,29 @@ pub fn on_swapchain_resize(device_ptr: usize) {
     }
 }
 
+/// Lock-free check (`< 0.3 ns`) for whether `GpuSurface` currently holds committed VRAM resources.
+#[inline]
+pub fn has_live_surface() -> bool {
+    SURFACE_READY_DEV.load(Ordering::Relaxed) != 0
+}
+
+/// Drops ONLY the committed overlay `GpuSurface` (`texture` + upload ring buffers = ~25 MB VRAM)
+/// for `device_ptr` once the caller has verified non-blocking that all GPU work referencing it
+/// has retired (`fence.GetCompletedValue() >= fence_val`). Keeps compiled `d3d12_quad` PSOs warm
+/// so re-opening Menyoo later has zero shader-compile stutter while freeing 100% of overlay VRAM
+/// back to the game whenever Menyoo stays closed!
+pub fn release_idle_surface(device_ptr: usize) {
+    if device_ptr == 0 || SURFACE_READY_DEV.load(Ordering::Relaxed) != device_ptr {
+        return;
+    }
+    if let Ok(mut guard) = SURFACE.try_lock()
+        && guard.as_ref().is_some_and(|s| s.device_ptr == device_ptr)
+    {
+        *guard = None;
+        SURFACE_READY_DEV.store(0, Ordering::Release);
+    }
+}
+
 /// Releases all D3D12 resources (`GpuSurface` + upload ring + in-flight readback buffer)
 /// owned by `device_ptr` once its command queue has drained and no swapchains remain on it.
 /// Prevents zombie `ID3D12Device` leaks and pointer-reuse (ABA) hazards on device recreation.
@@ -474,8 +497,9 @@ fn step_composited_snapshot(
 #[allow(dead_code)]
 fn _keep_path_import(_: &Path) {}
 
-/// Number of upload staging buffers in the ring (matches `NUM_ALLOCS = 4` in proxy).
-const UPLOAD_RING: usize = 4;
+/// Number of upload staging buffers in the ring (`2` slots = `16.6 MB`, halving staging VRAM vs 4;
+/// safe because CPU->GPU uploads are throttled to `>= 32 ms` / `<= 30 Hz`).
+const UPLOAD_RING: usize = 2;
 
 struct GpuSurface {
     device_ptr: usize,
@@ -989,7 +1013,10 @@ mod tests {
     #[test]
     fn resize_and_device_release_hooks_stay_clean_when_idle() {
         on_swapchain_resize(0xCAFE_BABE);
+        release_idle_surface(0xCAFE_BABE);
         release_device_resources(0xCAFE_BABE);
+        assert!(!has_live_surface());
         assert!(!composited_png_pending());
+        assert_eq!(UPLOAD_RING, 2);
     }
 }

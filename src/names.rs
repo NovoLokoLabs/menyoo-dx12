@@ -152,6 +152,7 @@ struct NameTable {
     items: Vec<InventoryItemEntry>,
     items_by_hash: HashMap<u32, usize>,
     locations: Vec<LocationEntry>,
+    vehicle_mod_items: HashMap<u32, String>,
 }
 
 impl NameTable {
@@ -168,6 +169,7 @@ impl NameTable {
             + self.tattoos.len()
             + self.items.len()
             + self.locations.len()
+            + self.vehicle_mod_items.len()
     }
 
     fn parse_json(raw: &str) -> Self {
@@ -204,6 +206,9 @@ impl NameTable {
                     &mut table.items_by_hash,
                 ),
                 "locations" => parse_locations_section(value, &mut table.locations),
+                "vehicle_mod_items" => {
+                    parse_u32_name_section(value, &mut table.vehicle_mod_items)
+                }
                 _ => {}
             }
         }
@@ -271,6 +276,19 @@ pub fn lookup_ped(hash64: u64) -> Option<PedNameEntry> {
     }
     let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
     guard.peds.get(&hash64).cloned()
+}
+
+/// Returns all loaded ped catalog entries `(hash64, PedNameEntry)` sorted deterministically
+/// by `hash64`.
+pub fn peds() -> Vec<(u64, PedNameEntry)> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(u64, PedNameEntry)> = guard
+        .peds
+        .iter()
+        .map(|(&h, e)| (h, e.clone()))
+        .collect();
+    out.sort_unstable_by_key(|(h, _)| *h);
+    out
 }
 
 /// Looks up a vehicle display name by its 64-bit model hash.
@@ -543,6 +561,23 @@ pub fn locations_by_category(category: &str) -> Vec<LocationEntry> {
 pub fn location_count() -> usize {
     let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
     guard.locations.len()
+}
+
+/// Looks up a human-readable vehicle mod / composite preset item label by its 32-bit item hash
+/// from external `names.json` (`"vehicle_mod_items"`).
+pub fn lookup_mod_item(hash32: u32) -> Option<String> {
+    if hash32 == 0 {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.vehicle_mod_items.get(&hash32).cloned()
+}
+
+/// Returns the number of loaded vehicle mod item name entries from external `names.json`
+/// (`"vehicle_mod_items"`).
+pub fn mod_item_count() -> usize {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    guard.vehicle_mod_items.len()
 }
 
 /// Returns `true` when `name` is an unhelpful generic placeholder (such as `"Player"`,
@@ -2840,5 +2875,54 @@ mod tests {
         assert!(!npc_fb.to_ascii_lowercase().contains("player"));
         let anim_fb = format_unnamed_ped_fallback(PedCatalogCategory::Animal, false, true, 0x5566_7788_0000_0000);
         assert_eq!(anim_fb, "Wildlife [0x55667788]");
+    }
+
+    #[test]
+    fn v316_vehicle_mod_items_roundtrip_and_zero_filter() {
+        let _lock = global_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_names_mod_items_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = r#"{
+            "schema_version": 6,
+            "vehicle_mod_items": {
+                "0x0": "Ignored Zero Placeholder",
+                "0x11223344": "Widebody Street Kit",
+                "0x55667788": "Track Aero Package"
+            }
+        }"#;
+        std::fs::write(dir.join("names.json"), payload).expect("write names.json");
+
+        let count = reload(&dir);
+        assert_eq!(count, 2);
+        assert_eq!(mod_item_count(), 2);
+        assert_eq!(
+            lookup_mod_item(0x1122_3344).as_deref(),
+            Some("Widebody Street Kit")
+        );
+        assert_eq!(
+            lookup_mod_item(0x5566_7788).as_deref(),
+            Some("Track Aero Package")
+        );
+        assert_eq!(lookup_mod_item(0), None);
+        assert_eq!(lookup_mod_item(0xDEAD_BEEF), None);
+
+        // Older names.json without `vehicle_mod_items` must still parse cleanly with 0 mod items.
+        let legacy_payload = r#"{
+            "schema_version": 6,
+            "weapons": { "0xAAAA1111": "Test Sidearm" }
+        }"#;
+        std::fs::write(dir.join("names.json"), legacy_payload).expect("write legacy names.json");
+        let legacy_count = reload(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(legacy_count, 1);
+        assert_eq!(mod_item_count(), 0);
+        assert_eq!(lookup_mod_item(0x1122_3344), None);
     }
 }
