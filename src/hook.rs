@@ -9343,7 +9343,13 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 return;
             }
             if LOADOUT_ACTIVE.load(Ordering::Acquire) { cancel_weapon_loadout(); }
-            give_single_weapon(base, rvas, hash32, award_hash32, ammo_award_hash32, equip);
+            if trainer::native_weapon_definition_present(base,rvas,1,hash32) {
+                let descriptor=trainer::LoadOutWeapon {weapon_hash32:hash32,..Default::default()};
+                let tx=give_weapon_descriptors_batch(base,rvas,&[descriptor]);
+                set_loadout_status(if tx!=0 {format!("Preset 0x{hash32:08X} submitted; check weapon and finish.")} else {format!("Preset 0x{hash32:08X} refused.")});
+            } else {
+                give_single_weapon(base, rvas, hash32, award_hash32, ammo_award_hash32, equip);
+            }
         }
         MainThreadCmd::GiveLoadout(loadout_hash32) => {
             if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
@@ -42345,7 +42351,19 @@ fn advance_carried_loadout(
         *const trainer::WeaponAddDesc,
         *const trainer::InvZeroCallback,
     ) = unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon) as usize) };
+    if let Some(item_hash)=trainer::weapon_preset_item_hash(base,rvas,hash) {
+        let descriptor=trainer::LoadOutWeapon {weapon_hash32:hash,ammo:item.ammo,..Default::default()};
+        tx=give_weapon_descriptors_batch(base,rvas,&[descriptor]);
+        if tx==0 {return Err(format!("Stopped: preset 0x{hash:08X} was refused."));}
+        job.plan.items[job.next-1].hash=item_hash;
+        job.waiting=Some((item_hash,false,now.saturating_add(2000)));
+        return Ok(());
+    }
     add(inv + 0x190, &mut tx, &desc, &callback);
+    if tx == 0 {
+        let descriptor=trainer::LoadOutWeapon {item_hash32:hash,ammo:item.ammo,..Default::default()};
+        tx=give_weapon_descriptors_batch(base,rvas,&[descriptor]);
+    }
     if tx == 0 {
         // Retry the native explicit weapon-info field without ammo in the same carried
         // inventory. Never bypass carry limits or silently send a loadout to overflow.

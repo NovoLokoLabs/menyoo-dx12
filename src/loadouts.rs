@@ -1,6 +1,6 @@
 //! Carried-slot presets ported from our previous trainer.
 use crate::trainer::{WeaponAttachmentEntry, WeaponCatalogEntry};
-pub const LABELS: [&str; 10] = [
+pub const LABELS: [&str; 12] = [
     "Sniper + rifle + two handguns",
     "Rifle + shotgun + two handguns",
     "Shotgun + launcher + two handguns",
@@ -11,6 +11,8 @@ pub const LABELS: [&str; 10] = [
     "Scout: sniper + SMG",
     "Sidearms + field equipment",
     "Field equipment only (keep weapons)",
+    "Anti-armour: H-AT + rifle",
+    "Unique weapons: sniper + SMG",
 ];
 pub const PISTOL: u32 = 0x18D5FA97;
 pub const SMG: u32 = 0xC6E9A5C5;
@@ -112,7 +114,8 @@ pub fn group(w: &WeaponCatalogEntry) -> u32 {
             if n.contains("sniper")
                 || n.contains("laird")
                 || n.contains("ff-sr")
-                || n.contains("kalinga")
+                || n.contains("sm-69")
+                || n.contains("sms-01")
             {
                 SNIPER
             } else {
@@ -122,7 +125,7 @@ pub fn group(w: &WeaponCatalogEntry) -> u32 {
         "Heavy & Throwables" => {
             if n.contains("grenade") || n.contains("molotov") || n.contains("throwing") {
                 THROW
-            } else if n.contains("launcher") || n.contains("rpg") {
+            } else if n.contains("launcher") || n.contains("rpg") || n.contains("h-at") {
                 LAUNCHER
             } else {
                 0
@@ -155,7 +158,21 @@ fn pick(
     if candidates.is_empty() {
         return false;
     }
-    let w = candidates[next(seed) % candidates.len()];
+    // Prefer concrete named variants, keeping the exact definition hash for the native grant.
+    // Suppressed loadouts deliberately prefer the requested compatible base models.
+    let preferred: &[&str] = match (g,silent) {
+        (PISTOL,true)=>&["Duke 1922"],
+        (SNIPER,true)=>&["Shrewsbury SM-69", "Shrewsbury SMS-01"],
+        (LAUNCHER,_)=>&["Hauners H-AT"],
+        (PISTOL,_)=>&["Convict Kalinga .50", "Couch Potato Mustang .357"],
+        (SMG,_)=>&["Chromium W-10", "Crabshack VF5", "Conspiracist Type 9"],
+        (RIFLE,_)=>&["Clunker 556", "Cockroach Xtreme 556", "Cold War 556"],
+        (SNIPER,_)=>&["Cruel Huntsman's SM-69", "FIB SM-69", "Firebreak SM-69"],
+        (SHOTGUN,_)=>&["CPD Moreland 850", "Darknite Drifter"],
+        _=>&[],
+    };
+    let w = preferred.iter().find_map(|name|candidates.iter().find(|w|w.name.eq_ignore_ascii_case(name)).copied())
+        .unwrap_or_else(||candidates[next(seed) % candidates.len()]);
     items.push(Item {
         hash: w.hash32,
         alternatives: Vec::new(),
@@ -168,6 +185,20 @@ fn pick(
     });
     true
 }
+fn required_field_equipment(weapons:&[WeaponCatalogEntry])->Result<Vec<Item>,String> {
+    let mut result=Vec::new();
+    for (label,terms) in [
+        ("binoculars", &["binocular"][..]),
+        ("torch", &["torch","flashlight"][..]),
+        ("fishing rod", &["fishing rod","fishingrod","fishing_rod"][..]),
+    ] {
+        let Some(w)=weapons.iter().find(|w|w.hash32!=0 && terms.iter().any(|t|format!("{} {}",w.name,w.model_name).to_ascii_lowercase().contains(t))) else {
+            return Err(format!("Missing {label} definition; existing weapons kept. Rescan catalogue."));
+        };
+        result.push(Item {hash:w.hash32,ammo:0,suppressor:None,alternatives:Vec::new()});
+    }
+    Ok(result)
+}
 pub fn build_with_attachments(
     weapons: &[WeaponCatalogEntry],
     preset: u8,
@@ -177,16 +208,10 @@ pub fn build_with_attachments(
     if preset as usize >= LABELS.len() {
         return Err("Unknown loadout.".into());
     }
+    // Validate all mandatory equipment before clearing or replacing any carried weapons.
+    let equipment=required_field_equipment(weapons)?;
     let mut items = Vec::new();
-    if preset == 9 {
-        for w in weapons.iter().filter(|w| w.hash32 != 0 && field_tool(w)) {
-            if !items.iter().any(|i: &Item| i.hash == w.hash32) {
-                items.push(Item { hash: w.hash32, ammo: 0, suppressor: None, alternatives: Vec::new() });
-            }
-        }
-        return if items.is_empty() { Err("No field equipment discovered. Rescan the weapon catalogue.".into()) }
-            else { Ok(Plan { items, clear: Vec::new() }) };
-    }
+    if preset == 9 {return Ok(Plan {items:equipment,clear:Vec::new()});}
     let silent = preset == 4;
     if !pick(weapons, &mut items, PISTOL, silent, attachments, &mut seed) {
         return Err(if silent {
@@ -207,6 +232,8 @@ pub fn build_with_attachments(
         6 => [RIFLE, LMG],
         7 => [SNIPER, SMG],
         8 => [0, 0],
+        10 => [LAUNCHER, RIFLE],
+        11 => [SNIPER, SMG],
         _ => {
             let all = [SMG, RIFLE, SHOTGUN, SNIPER, LMG, LAUNCHER];
             let mut available: Vec<_> = all
@@ -263,11 +290,7 @@ pub fn build_with_attachments(
             });
         }
     }
-    for w in weapons.iter().filter(|w| w.hash32 != 0 && field_tool(w)) {
-        if !items.iter().any(|i| i.hash == w.hash32) {
-            items.push(Item { hash: w.hash32, ammo: 0, suppressor: None, alternatives: Vec::new() });
-        }
-    }
+    items.extend(equipment);
     let selected: Vec<_> = items.iter().map(|i| i.hash).collect();
     for item in &mut items {
         if item.suppressor.is_some() { continue; }
@@ -361,13 +384,16 @@ mod tests {
             weapon(7, MELEE, "Knife"),
             weapon(8, THROW, "Grenade"),
             weapon(9, MELEE, "Bat"),
+            weapon(20, MELEE, "Binoculars"),
+            weapon(21, MELEE, "Torch"),
+            weapon(22, MELEE, "Fishing Rod"),
         ]
     }
     #[test]
     fn presets_obey_carry_slots_and_keep_tools_out() {
         for p in 0..5 {
             let plan = build(&catalog(), p, 3).unwrap();
-            assert_eq!(plan.items.len(), 6);
+            assert_eq!(plan.items.len(), 9);
             assert_eq!(plan.items.iter().filter(|i| i.hash <= 2).count(), 2);
             assert!(!plan.items.iter().any(|i| i.hash == 9));
             assert!(!plan.clear.contains(&7));
@@ -435,7 +461,7 @@ mod tests {
         let combat = build(&c, 0, 1).unwrap();
         assert!(!combat.clear.iter().any(|h| [20,21,22].contains(h)));
         assert_eq!(combat.items.iter().filter(|i| [20,21,22].contains(&i.hash)).count(),3);
-        assert!(build(&catalog(),9,1).is_err());
+        assert!(build(&catalog().into_iter().filter(|w|!field_tool(w)).collect::<Vec<_>>(),9,1).is_err());
     }
     #[test]
     fn expanded_presets_obey_long_gun_limits() {
@@ -447,6 +473,18 @@ mod tests {
             let longs=plan.items.iter().filter(|i| c.iter().any(|w| w.hash32==i.hash && [SMG,RIFLE,SHOTGUN,SNIPER,LMG,LAUNCHER].contains(&group(w)))).count();
             assert_eq!(longs,if preset==8 {0}else{2});
         }
+    }
+    #[test]
+    fn requested_weapons_are_preferred_and_equipment_is_mandatory() {
+        let mut c=catalog();
+        c.extend([weapon(30,PISTOL,"Duke 1922"),weapon(31,SNIPER,"Shrewsbury SM-69"),
+            weapon(32,LAUNCHER,"Hauners H-AT"),weapon(33,RIFLE,"Clunker 556"),weapon(34,SMG,"Chromium W-10")]);
+        let suppressed=build(&c,4,7).unwrap();
+        for hash in [30,31] {assert!(suppressed.items.iter().any(|i|i.hash==hash && i.suppressor.is_some()));}
+        let anti_armour=build(&c,10,7).unwrap();
+        for hash in [32,33,20,21,22] {assert!(anti_armour.items.iter().any(|i|i.hash==hash));}
+        let missing=c.into_iter().filter(|w|w.hash32!=22).collect::<Vec<_>>();
+        assert!(build(&missing,10,7).unwrap_err().contains("fishing rod"));
     }
     #[test]
     fn refused_weapon_retries_are_bounded_distinct_and_same_class() {

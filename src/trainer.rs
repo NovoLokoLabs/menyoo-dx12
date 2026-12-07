@@ -542,6 +542,25 @@ pub fn native_weapon_definition_present(base:u64,rvas:&RvaTable,kind:u8,hash:u32
     false
 }
 
+/// Resolve the inventory item underlying a registered weapon preset.
+pub fn weapon_preset_item_hash(base:u64,rvas:&RvaTable,hash:u32)->Option<u32> {
+    if !native_weapon_definition_present(base,rvas,1,hash) {return None;}
+    let table=safe_read::<u64>((base+rvas.weapon_info_table) as usize)?;
+    let relative=safe_read::<u64>((base+rvas.item_info_base) as usize)?;
+    let count=safe_read::<u32>((table+0x14) as usize)?;
+    let offsets=safe_read::<u64>((table+0x18) as usize)?;
+    for index in 0..count {
+        let offset=safe_read::<u32>((offsets+u64::from(index)*4) as usize)?;
+        if offset==0 {continue;}
+        let record=relative+u64::from(offset);
+        if safe_read::<u32>((record+0x20) as usize)==Some(hash) {
+            let item=safe_read::<u64>((record+0x28) as usize).filter(|&p|p>0x10000)?;
+            return safe_read::<u32>((item+rvas.item_info_hash) as usize).filter(|&h|h!=0);
+        }
+    }
+    None
+}
+
 /// 16-byte-aligned entity script handle (`[u64; 2]`) required by `vmovdqa` task/relationship natives.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default)]
@@ -7868,9 +7887,18 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             if hash32 == 0 || !seen.insert(hash32) {
                 continue;
             }
-            let wep_ptr = reader
+            // Ambient/internal presets are not extra player-facing weapon variants.
+            let catalogue_definition=native_weapon_definitions().iter().find(|d|d.hash32==hash32);
+            if table_rva==rvas.weapon_info_table && catalogue_definition.is_none() {continue;}
+            let equipment=catalogue_definition.is_some_and(|d|matches!(d.name.as_str(),"Binoculars"|"Torch"|"Fishing Rod"));
+            let definition_target = reader
                 .read::<u64>((item_info + rvas.item_info_wep_ptr) as usize)
                 .unwrap_or(0);
+            // Presets point to a CItemInfo, whose weapon pointer is one level deeper.
+            // Treating the item itself as CWeaponInfo produced bogus ammo/groups/base names.
+            let wep_ptr = if table_rva == rvas.weapon_info_table && definition_target > 0x10000 {
+                reader.read::<u64>((definition_target + rvas.item_info_wep_ptr) as usize).unwrap_or(0)
+            } else { definition_target };
             if wep_ptr < 0x10000 {
                 continue;
             }
@@ -7923,7 +7951,7 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
                     && matches!(reader.read::<u32>((sub + 0x28) as usize).unwrap_or(0), 1..=64);
                 let in_wep_table_and_inv = table_rva == rvas.weapon_info_table
                     && (cat_direct_ok.contains(&hash32) || award_map.contains_key(&hash32));
-                if !valid_dmg && !in_wep_table_and_inv {
+                if !valid_dmg && !in_wep_table_and_inv && !equipment {
                     continue;
                 }
             }
@@ -8051,8 +8079,13 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             live_name = text_map.get(&w.hash32).cloned();
         }
 
-        let db_name = crate::names::lookup_weapon(w.hash32);
-        let (name, has_display_name) = if let Some(real) = live_name {
+        // Exact definition labels take precedence over inherited base-model text.
+        let db_name = native_weapon_definitions().iter().find(|d|d.hash32==w.hash32)
+            .map(|d|d.name.clone()).or_else(||crate::names::lookup_weapon(w.hash32));
+        let (name, has_display_name) = if let Some(exact) = db_name.clone() {
+            named_count += 1;
+            (exact, true)
+        } else if let Some(real) = live_name {
             named_count += 1;
             (real, true)
         } else if let Some(db) = db_name.clone() {
@@ -8098,7 +8131,7 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             ammo_hash32: w.ammo_hash32,
             ammo_award_hash32: w.ammo_award_hash32,
             ammo_types: w.ammo_types,
-            weapon_group: reader.read::<u64>((w.wep_ptr + rvas.wep_holder_info_off) as usize).filter(|&info|info>0x10000).and_then(|info|reader.read::<u32>((info+0x2c) as usize)).unwrap_or(0),
+            weapon_group: w.group_hash,
             is_firearm: w.is_firearm,
             in_inv_db: w.in_inv_db,
             free_award: w.free_award,

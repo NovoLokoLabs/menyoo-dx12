@@ -10578,9 +10578,10 @@ impl MenyooState {
                     let definitions=trainer::native_weapon_definitions();
                     if !definitions.is_empty() { items.push(MenuItem::sep("---Native Specs, Kits & Equipment---")); }
                     for (index,entry) in definitions.iter().enumerate() {
+                        if self.live_weapons.iter().any(|w|w.hash32==entry.hash32) {continue;}
                         if !needle.is_empty() && !entry.name.to_ascii_lowercase().contains(&needle) && !format!("{:08x}",entry.hash32).contains(&needle) {continue;}
                         items.push(MenuItem::option(&truncate_menu_label(&entry.name,36),Action::GiveNativeWeaponDefinition(index),
-                            "Requests a verified native definition. Check Loadout Status and inventory for the result.",true).with_preview_spec(PreviewSpec {
+                            "Requests a weapon definition. Check Loadout Status; variant support requires in-game testing.",true).with_preview_spec(PreviewSpec {
                                 kind:PreviewKind::Weapon,title:entry.name.clone(),subtitle:"Native definition; runtime confirmation required".into(),badge:"SPEC / KIT".into(),
                                 exact_slug:slugify(&entry.name),hash_hex:format!("{:08x}",entry.hash32),category_slug:String::new(),
                             }));
