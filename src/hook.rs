@@ -7296,7 +7296,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
             apply_ped_replenish_stamina_only(base, &rvas);
         }
         if (loops & LOOP_INF_CORES_SPECIAL) != 0 {
-            apply_ped_replenish_all_cores(base, &rvas);
+            // Automatic maintenance must never call the full survival/health reset.
+            apply_ped_replenish_stamina_only(base, &rvas);
+            apply_ped_replenish_focus_only(base, &rvas);
         }
         if (loops & LOOP_VEH_INF_FUEL) != 0 {
             apply_refill_vehicle_fuel(base, &rvas);
@@ -18763,7 +18765,19 @@ fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
             rep_st(comp);
         }
     }
+}
 
+/// Replenishes STRICTLY Focus / Special Ability bar & core via `fn_ped_replenish_special_cores` —
+/// ZERO writes to Health, Stamina, Armor, Metabolism, or Survival Core!
+fn apply_ped_replenish_focus_only(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_ped_replenish_special_cores != 0 {
+        let rep_spec: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_special_cores) as usize) };
+        rep_spec(ped);
+    }
 }
 
 /// Full GTA Survival Replenish: Health, Armor, Metabolism Exhaustion Reset, Stamina,
@@ -23646,7 +23660,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 
     // 7. Infinite Eagle Eye / Focus Lock: keeps GTA Special Ability bar & cores topped at 100%!
     if (ex & LOOP_EX_EAGLE_EYE) != 0 && tick % 10 == 0 {
-        apply_ped_replenish_all_cores(base, rvas);
+        apply_ped_replenish_focus_only(base, rvas);
     }
 
     // 8. Body Carrying Ped Loop: carries grabbed ped cleanly on player's right shoulder (pool-validated)!
@@ -42162,10 +42176,13 @@ fn loadout_query_available(base:u64,rvas:&RvaTable)->bool {
         ==Some([0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x81,0xEC,0xD0,0x00,0x00,0x00,0x48,0x89,0xD6])
 }
 fn loadout_owned_weapon(base:u64,rvas:&RvaTable,inv:u64,hash:u32)->Option<u64>{
+    loadout_owned_item(base,rvas,inv,hash,true)
+}
+fn loadout_owned_item(base:u64,rvas:&RvaTable,inv:u64,hash:u32,carried_only:bool)->Option<u64>{
     let find:extern "system" fn(u64,*const u32,*mut i32,*mut i32)->u64=unsafe {std::mem::transmute((base+rvas.fn_inv_find_item_by_def) as usize)};
     // Match the game's own FindWeapon helper at 0x01AEEA70: location 1, mode -1.
     // Location -1 also finds weapons outside carried slots, which remain after removal.
-    let (mut slot,mut mode)=(1,-1);
+    let (mut slot,mut mode)=(if carried_only {1}else{-1},-1);
     let item=find(inv+0x190,&hash,&mut slot,&mut mode);
     (item>0x10000).then_some(item)
 }
@@ -42227,7 +42244,7 @@ fn advance_carried_loadout(
         // The previous trainer advanced after dispatch rather than waiting for record deletion.
         if removing {
             if now < deadline { return Ok(()); }
-        } else if loadout_owned_weapon(base,rvas,inv,hash).is_none() {
+        } else if loadout_owned_item(base,rvas,inv,hash,!job.plan.keeps_item(hash)).is_none() {
             if now >= deadline {
                 return Err(format!(
                     "Stopped: inventory did not confirm storage of 0x{hash:08X}."
@@ -42244,7 +42261,7 @@ fn advance_carried_loadout(
         }
         job.waiting = None;
     }
-    // Clear only old firearms/bulky hand weapons. Keep knives, throwables and equipment.
+    // Only firearm slots are replaceable. Retained equipment, explosives and all melee stay.
     if let Some(&hash) = job.plan.clear.get(job.clear_next) {
         job.clear_next += 1;
         if loadout_owned_weapon(base,rvas,inv,hash).is_some() {
@@ -42266,7 +42283,7 @@ fn advance_carried_loadout(
             .plan
             .items
             .iter()
-            .filter_map(|i| i.suppressor.map(|c| (i.hash, c)))
+            .filter_map(|i| i.suppressor.map(|c| (job.plan.inventory_hash(i.hash), c)))
             .collect();
         let Some(&(weapon, component)) = fitting.get(job.attachment_next) else {
             return Err(format!(
@@ -42319,7 +42336,23 @@ fn advance_carried_loadout(
     };
     let hash = item.hash;
     job.next += 1;
-    if loadout_owned_weapon(base,rvas,inv,hash).is_some() {
+    let owned_hash=job.plan.inventory_hash(hash);
+    let retained=job.plan.keeps_item(hash);
+    if job.plan.melee.contains(&owned_hash) {
+        if let Some(existing)=job.plan.melee.iter().copied().find(|&h|loadout_owned_item(base,rvas,inv,h,false).is_some()) {
+            set_loadout_status(format!("Keeping existing melee 0x{existing:08X}; {} / {}...",job.next,job.plan.items.len()));
+            return Ok(());
+        }
+    }
+    if loadout_owned_item(base,rvas,inv,owned_hash,!retained).is_some() {
+        // Retained entries live outside the firearm wheel slots. Reuse them, and
+        // replenish consumables without granting a duplicate non-droppable item.
+        if retained && item.ammo!=0 && rvas.fn_inv_add_weapon_ammo!=0 {
+            let ammo:extern "system" fn(u64,*mut u32,u32,i64,u32)=unsafe {std::mem::transmute((base+rvas.fn_inv_add_weapon_ammo) as usize)};
+            let mut tx=0;
+            ammo(inv+0x190,&mut tx,owned_hash,i64::from(item.ammo),rvas.give_loadout_reason);
+        }
+        set_loadout_status(format!("Keeping existing item 0x{owned_hash:08X}; {} / {}...",job.next,job.plan.items.len()));
         return Ok(());
     }
     // Same on-person descriptor as our previous trainer: no overflow bypass and no equip churn.
@@ -42355,7 +42388,6 @@ fn advance_carried_loadout(
         let descriptor=trainer::LoadOutWeapon {weapon_hash32:hash,ammo:item.ammo,..Default::default()};
         tx=give_weapon_descriptors_batch(base,rvas,&[descriptor]);
         if tx==0 {return Err(format!("Stopped: preset 0x{hash:08X} was refused."));}
-        job.plan.items[job.next-1].hash=item_hash;
         job.waiting=Some((item_hash,false,now.saturating_add(2000)));
         return Ok(());
     }
@@ -42380,14 +42412,9 @@ fn advance_carried_loadout(
         }
     }
     if tx == 0 {
-        if let Some(alternate) = crate::loadouts::retry_item(&mut job.plan, job.next - 1) {
-            job.next -= 1;
-            set_loadout_status(format!("Weapon 0x{hash:08X} refused; trying same-class 0x{alternate:08X}."));
-            return Ok(());
-        }
         return Err(format!("Stopped: weapon 0x{hash:08X} was refused."));
     }
-    job.waiting = Some((hash, false, now.saturating_add(2000)));
+    job.waiting = Some((owned_hash, false, now.saturating_add(2000)));
     set_loadout_status(format!(
         "Storing {} / {}...",
         job.next,
@@ -42412,5 +42439,24 @@ fn advance_carried_loadout(
         assert!(super::loadout_query_available(bytes.as_ptr() as u64,&r));
         bytes[8]=0x90;assert!(!super::loadout_query_available(bytes.as_ptr() as u64,&r));
         r.fn_inv_find_item_by_def=0;assert!(!super::loadout_query_available(bytes.as_ptr() as u64,&r));
+    }
+}
+
+#[cfg(test)]
+mod retained_inventory_query_tests {
+    use super::*;
+    static LOCATION:std::sync::atomic::AtomicI32=std::sync::atomic::AtomicI32::new(0);
+    extern "system" fn find(_inv:u64,_hash:*const u32,location:*mut i32,_mode:*mut i32)->u64 {
+        let location=unsafe {*location};
+        LOCATION.store(location,Ordering::Relaxed);
+        if location==-1 {0x20000}else{0}
+    }
+    #[test]
+    fn retained_items_are_found_outside_firearm_slots() {
+        let mut r=RvaTable::default();r.fn_inv_find_item_by_def=find as *const () as u64;
+        assert_eq!(loadout_owned_item(0,&r,0x10000,0x8d6185fc,false),Some(0x20000));
+        assert_eq!(LOCATION.load(Ordering::Relaxed),-1);
+        assert_eq!(loadout_owned_weapon(0,&r,0x10000,0x29eb8ae0),None);
+        assert_eq!(LOCATION.load(Ordering::Relaxed),1);
     }
 }

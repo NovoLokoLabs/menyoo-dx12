@@ -7237,7 +7237,7 @@ impl MenyooState {
                 let d = hook::live_diag_snapshot();
                 items.push(MenuItem::sep("---Sandbox Engine Cores, Stamina & Special---"));
                 items.push(MenuItem::option("Replenish All Cores & Special", Action::ReplenishAllCores, "Refills Health, Armor, Hunger/Survival Cores, Metabolism, Stamina & Special Ability Bar!", true));
-                items.push(MenuItem::toggle("Infinite Cores & Special Loop", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Continuously locks Sandbox Engine survival cores, metabolism, stamina & special bar at 100%!", true));
+                items.push(MenuItem::toggle("Infinite Cores & Special Loop", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Maintains stamina and focus without survival resets. Blood and dirt are left alone.", true));
                 items.push(MenuItem::option("Clean Ped Blood & Dirt", Action::CleanPedDamage, "Clears blood splatters, mud & wound decals via native ped_clean_damage!", true));
                 items.push(MenuItem::option("Clear Bounty & Regional Heat", Action::ClearBountyAndHeat, "Clears global bounty state, PCF_HasBounty flag & active wanted stars!", true));
                 items.push(MenuItem::option("Wipe All Crime-ID & Vehicle Heat", Action::WipeAllCrimeHeat, "Full Metro crime wiper: clears stars, vehicle plate heat & hot-zone timers!", true));
@@ -15532,10 +15532,7 @@ impl MenyooState {
             Action::ToggleInfCoresSpecial => {
                 self.player_inf_cores_special = !self.player_inf_cores_special;
                 self.sync_hook_loops();
-                if self.player_inf_cores_special {
-                    let _ = hook::enqueue(MainThreadCmd::ReplenishAllCores);
-                }
-                self.push_toast("Survival & Cores", "Infinite Cores & Special", if self.player_inf_cores_special { "Survival cores, stamina & special bar locked at 100%!" } else { "Infinite cores loop OFF." }, Duration::from_secs(3), false);
+                self.push_toast("Survival & Cores", "Infinite Stamina & Focus", if self.player_inf_cores_special { "Stamina/focus maintained; blood and dirt preserved. Survival refill stays manual." } else { "Infinite stamina/focus OFF." }, Duration::from_secs(3), false);
             }
             Action::ToggleNoWitnesses => {
                 self.player_no_witnesses = !self.player_no_witnesses;

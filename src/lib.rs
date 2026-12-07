@@ -4282,7 +4282,7 @@ mod tests {
         assert_ne!(hook::active_loop_mask_ex() & hook::LOOP_EX_AUTO_TP_WAYPOINT, 0);
         state.auto_tp_waypoint = false;
         state.sync_hook_loops();
-        check_live(&mut state, menu::SubmenuId::WeaponOptions, "Sniper + rifle + two handguns");
+        check_live(&mut state, menu::SubmenuId::WeaponOptions, "All-rounder: rifle + shotgun");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "Infinite Ammo");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "No Reload");
         check_live(&mut state, menu::SubmenuId::WeaponOptions, "One-Hit Kill");

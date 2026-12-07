@@ -182,6 +182,7 @@ pub struct WeaponCatalogEntry {
     pub category: String,
     pub has_display_name: bool,
     pub hash32: u32,
+    pub inventory_hash32: u32,
     pub award_hash32: u32,
     pub ammo_hash32: u32,
     pub ammo_award_hash32: u32,
@@ -7831,6 +7832,7 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
         wep_ptr: u64,
         cat_ptr: u64,
         hash32: u32,
+        inventory_hash32: u32,
         award_hash32: u32,
         ammo_hash32: u32,
         ammo_award_hash32: u32,
@@ -7964,7 +7966,11 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             let direct_ok = cat_direct_ok.contains(&hash32);
             let in_inv_db = direct_ok || award_hash32 != 0;
             let cat_ptr = hash_to_cat_ptr.get(&hash32).copied().unwrap_or(0);
+            let inventory_hash32=if table_rva==rvas.weapon_info_table {
+                reader.read::<u32>((definition_target+rvas.item_info_hash) as usize).unwrap_or(hash32)
+            } else {hash32};
             raw_weps.push(RawWep {
+                inventory_hash32,
                 item_info,
                 wep_ptr,
                 cat_ptr,
@@ -8127,6 +8133,7 @@ pub fn scan_live_weapon_catalog(base: u64, rvas: &RvaTable) -> Vec<WeaponCatalog
             category,
             has_display_name,
             hash32: w.hash32,
+            inventory_hash32: w.inventory_hash32,
             award_hash32: w.award_hash32,
             ammo_hash32: w.ammo_hash32,
             ammo_award_hash32: w.ammo_award_hash32,
@@ -11287,6 +11294,7 @@ mod tests {
             category: classify_weapon_category(name, firearm).to_owned(),
             has_display_name: true,
             hash32: h,
+            inventory_hash32: h,
             award_hash32: 0,
             ammo_hash32: 0,
             ammo_award_hash32: 0,
