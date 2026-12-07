@@ -182,12 +182,13 @@ Want retro clicks, sci-fi beeps, or your own favorite sound effects when scrolli
 
 ## 5. Translate Menyoo Into Your Own Language
 
-Menyoo already comes with **English**, **Spanish (`es-ES`)**, **French (`fr-FR`)**, **Portuguese (`pt-BR`)**, and **Turkish (`tr-TR`)**. You can add your own language in Notepad — no coding needed!
+Menyoo already ships with **100% complete language packs** for **English (`en-US.json` Complete Master Template)**, **Spanish (`es-ES.json`)**, **French (`fr-FR.json`)**, **Portuguese (`pt-BR.json`)**, and **Turkish (`tr-TR.json`)**. You can add your own language in Notepad — no coding needed!
 
 ### Step-by-Step
 
 1. Open **`menyooStuff\languages\`**.
-2. Make a copy of **`es-ES.json`** (or **`tr-TR.json`**) and rename your copy to your language code — for example **`de-DE.json`** (German), **`it-IT.json`** (Italian), **`pl-PL.json`** (Polish), or **`ru-RU.json`** (Russian).
+2. Make a copy of **`en-US.json`** (our complete English master template containing 100% of every menu label, title, prompt, and footer description!) and rename your copy to your language code — for example **`de-DE.json`** (German), **`it-IT.json`** (Italian), **`pl-PL.json`** (Polish), or **`ru-RU.json`** (Russian).
+   - *Note: Leave the original `en-US.json` file untouched in `menyooStuff\languages\` — Menyoo keeps the `0.00 ms` built-in English fast path automatically and will never show a duplicate "English" entry unless you edit `en-US.json` on purpose.*
 3. Open your new file in Notepad. Look at the top few lines:
 
 ```json
@@ -224,7 +225,26 @@ When you save something inside Menyoo, it drops a single clean file right into y
 | `menyooStuff\Outfits\` | Saved outfits & body presets (`.json`) | Save via **`Wardrobe -> Save Current Outfit + Body...`** — drop a friend's `.json` here to wear it! |
 | `menyooStuff\Vehicles\` | Saved custom cars (`.json`) | Save via **`Vehicle Options -> Saved Vehicles -> Save Current Vehicle Build...`** — drop `.json` files here to spawn them! |
 | `menyooStuff\Maps\` | Custom object / stunt maps (`.json`) | Save via **`Object Spooner -> Save Current Stunt Map...`** — drop `.json` maps here to load them! |
-| `menyooStuff\Previews\` | Custom preview pictures (`.png`) | Drop `.png` images here (widescreen `512x256` looks great) to customize menu pictures! |
+| `menyooStuff\Previews\` | Custom preview pictures (`.png`) | Drop 16:9 `.png` thumbnails into the subfolders below (details right under this table)! |
+
+### Custom Preview Pictures (Per-Weapon, Per-Vehicle, Ped & Prop PNGs)
+
+When **`Settings -> Visual Preview Cards`** is enabled, Menyoo displays a crisp floating preview card beside the menu whenever you highlight a weapon, vehicle, ped/skin, prop, or weather preset. You can swap in your own custom PNG pictures with zero coding:
+
+1. Open **`menyooStuff\Previews\`** and pick the matching subfolder:
+   - `weapons\` — weapons & loadouts
+   - `vehicles\` — vehicles (tip: click **`Vehicle Spawner -> Snap Vehicle Thumbnail (PNG)`** in-game to capture your current car automatically!)
+   - `peds\` — playable skins, NPCs & animals
+   - `props\` — Object Spooner props
+   - `weathers\` — weather presets
+2. Save your image as a standard **8-bit 16:9 `.png`** (**`320×180`** or **`640×360`** recommended).
+3. Menyoo checks **5 filenames in order** and uses the very first match it finds:
+   1. **`<name_slug>.png`** — lowercase display name with spaces/symbols turned into `_` (for example `combat_rifle.png` or `sport_coupe.png`)
+   2. **`<hash>.png`** — lowercase hex ID without `0x` (for example `1a2b3c4d.png`)
+   3. **`0x<hash>.png`** — lowercase hex ID with `0x` (for example `0x1a2b3c4d.png`)
+   4. **`<category>.png`** — category fallback image (for example `rifles.png`, `super.png`, or `animals.png`)
+   5. **`default.png`** — folder-wide fallback picture if none of the above exist
+4. Switch back to your game and press **`Ctrl + F7`** — Menyoo hot-reloads your new preview pictures instantly!
 
 ### Copying & Using Item IDs (Hashes)
 

@@ -212,6 +212,38 @@ function Ensure-Built {
         Write-Host "[Build] Skipped (-SkipBuild)." -ForegroundColor Yellow
         return $bins
     }
+    $hasCoreSource = Test-Path -LiteralPath (Join-Path $RepoRoot "proxy\Cargo.toml") -PathType Leaf
+    if (-not $hasCoreSource) {
+        if ($RequirePreview -and $bins.Exe) {
+            Write-Host "[Ready] Using existing menyoo-preview.exe (no Rust required)." -ForegroundColor Green
+            return $bins
+        }
+        if ((-not $RequirePreview) -and $bins.Dll) {
+            Write-Host "[Ready] Using existing dxgi.dll (no Rust required)." -ForegroundColor Green
+            return $bins
+        }
+        $releasesUrl = "https://github.com/joeplenty/menyoo-dx12/releases/latest"
+        Write-Host ""
+        Write-Host "  ==========================================================================" -ForegroundColor Yellow
+        Write-Host "   [!] Prebuilt 'dxgi.dll' was NOT found in this folder!" -ForegroundColor Yellow
+        Write-Host "  ==========================================================================" -ForegroundColor Yellow
+        Write-Host "   It looks like you downloaded the GitHub Source / Plugin SDK zip (Code ->" -ForegroundColor White
+        Write-Host "   Download ZIP) instead of the prebuilt Release zip — or Windows Defender" -ForegroundColor White
+        Write-Host "   quarantined 'dxgi.dll'." -ForegroundColor White
+        Write-Host ""
+        Write-Host "   Starting with v3.1.9+, the public GitHub repo contains ONLY the open-source" -ForegroundColor Gray
+        Write-Host "   Plugin SDK, scripts, languages & installer — 'dxgi.dll' is prebuilt inside:" -ForegroundColor Gray
+        Write-Host "     -> Menyoo-DX12-v3.2.2-Windows-x64.zip  (no Rust/Cargo required!)" -ForegroundColor Cyan
+        Write-Host "     -> $releasesUrl" -ForegroundColor Cyan
+        Write-Host ""
+        if (-not $NonInteractive) {
+            $openRel = Read-Host "   Open the GitHub Releases download page in your browser now? [Y/n]"
+            if (-not $openRel -or $openRel.Trim().ToLowerInvariant().StartsWith("y")) {
+                try { Start-Process $releasesUrl } catch {}
+            }
+        }
+        throw "Missing prebuilt dxgi.dll in '$RepoRoot'. Download 'Menyoo-DX12-v3.2.2-Windows-x64.zip' from $releasesUrl and extract it before running Install-Menyoo.cmd."
+    }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         if ($RequirePreview) {
             if ($bins.Exe) {
@@ -234,7 +266,7 @@ function Ensure-Built {
             Write-Host "[Ready] Using existing dxgi.dll (no Rust required)." -ForegroundColor Green
             return $bins
         }
-        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.2.0-Windows-x64.zip)? You can also install Rust 1.88+ from https://rustup.rs/."
+        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.2.2-Windows-x64.zip)? Download the prebuilt Release zip from https://github.com/joeplenty/menyoo-dx12/releases/latest."
     }
     Write-Host "[Build] Building dxgi.dll + menyoo-preview.exe (cargo build --release)..." -ForegroundColor Green
     Push-Location $RepoRoot

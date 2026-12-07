@@ -4,7 +4,7 @@
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-f74c00?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![DirectX 12](https://img.shields.io/badge/DirectX_12-Universal_Proxy-00d4ff?style=flat-square&logo=windows&logoColor=white)](docs/INSTALL.md)
-[![Schema v40](https://img.shields.io/badge/Schema-v40_(1,076_Built--In_Definitions)-ff2e9f?style=flat-square)](config/rvas.example.json)
+[![Schema v41](https://img.shields.io/badge/Schema-v41_(1,157_Built--In_Definitions)-ff2e9f?style=flat-square)](config/rvas.example.json)
 [![Plugin SDK v2](https://img.shields.io/badge/Plugin_SDK-v2_(MIT)-10b981?style=flat-square)](crates/menyoo-plugin-sdk/src/lib.rs)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/P5yrCNCDFT)
 [![License](https://img.shields.io/badge/License-Core_Closed_%7C_SDK_%26_Scripts_MIT-7c4dff?style=flat-square)](LICENSE)
@@ -16,7 +16,7 @@
 > [!TIP]
 > **New to modding or want to customize Menyoo?** Read our plain-English **[Beginner's Guide to Addons, Scripts, Themes, Sounds, Languages & Plugins](docs/ADDONS_AND_CUSTOMIZATION_GUIDE.md)** — zero coding required for `.ms` scripts, custom keybinds, themes, custom `.wav` sounds, translations, or sharing outfits/vehicles/maps!
 >
-> **Open Addons, Hardened Core (`v3.1.9+`):** Starting with `v3.1.9`, the compiled `dxgi.dll` core binary is closed-source and ships with all **1,076 Schema v40 definitions packed inside a zero-string binary table** (no plain-text `rvas.json` needed — optional disk overrides still supported!). Our **Plugin SDK v2, starter `.ms` scripts, language packs, installer, and guides remain 100% open & free (MIT)**.
+> **Open Addons, Hardened Core (`v3.1.9+`):** Starting with `v3.1.9`, the compiled `dxgi.dll` core binary is closed-source and ships with all **1,157 Schema v41 definitions packed inside a zero-string binary table** (no plain-text `rvas.json` needed — optional disk overrides still supported!). Our **Plugin SDK v2, starter `.ms` scripts, 100%-complete `en-US.json` + 4 translated language packs (`2,995` strings each), installer, and guides remain 100% open & free (MIT)**.
 
 ---
 
@@ -40,11 +40,11 @@ Universal DirectX 12 mod menu overlay & trainer framework in pure Rust. Drop-in 
 > [!IMPORTANT]
 > **Where `dxgi.dll` MUST go:** Drop **`dxgi.dll`** + **`menyooStuff\`** directly next to your DirectX 12 **engine `.exe`**! If your setup has a **`\bin\`** subfolder containing the DX12 `.exe`, install into **`\bin\`** — **NOT** the outer game-data folder. Or simply double-click **`Install-Menyoo.cmd`** and press **`1`** to auto-detect **`\bin\`** and chain any existing third-party `dxgi.dll` (camera / ultrawide / ReShade / OptiScaler) safely as **`dxgi_chain.dll`** automatically!
 
-1. Download **`Menyoo-DX12-v3.2.1-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
+1. Download **`Menyoo-DX12-v3.2.2-Windows-x64.zip`** from **[Releases](https://github.com/joeplenty/menyoo-dx12/releases)** and unzip it.
 2. Double-click **`Install-Menyoo.cmd`** and press **`1`** *(auto-detects your DirectX 12 `.exe` and `\bin\` folders in `~1 s`, clears Windows Mark-of-the-Web automatically, handles `[brackets]`/spaces safely, preserves any existing third-party `dxgi.dll` as `dxgi_chain.dll` for auto-chaining, protects `menu.ps1` launchers from auto-deleting `dxgi.dll` with automatic backup/uninstall restore, detects conflicting `ultrawide\dxgi.dll` files with 1-key chaining, and offers an optional Co-Op UDP `7788/27016` Windows Firewall rule `[4]`)*.
 3. Pick the folder containing your Windows DirectX 12 **engine / game `.exe`** *(if you use a desktop GUI launcher that unpacks or runs the engine `.exe` in another folder, `Install-Menyoo.cmd` automatically detects the real DirectX 12 engine folder and offers to redirect there!)*, then launch normally and press **`F7`** (or **`RB + D-Pad Left`** on Xbox / **`R1 + D-Pad Left`** on PS5 DualSense & PS4 DualShock).
 
-- **Everything is included** in the Release zip (`dxgi.dll` with built-in Schema v40 definitions, `menyooStuff\names.json`, `menyooConfig.ini`, 4 starter language packs `menyooStuff\languages\`, starter scripts `menyooStuff\scripts\`, `docs\ADDONS_AND_CUSTOMIZATION_GUIDE.md`, `menyooStuff\Maps\`, 32 studio preview cards, `Install-Menyoo.cmd`, and root **`Uninstall-Menyoo.cmd`**). You can also **drag-and-drop** `dxgi.dll` + `menyooStuff\` straight into your runner/game `.exe` folder manually.
+- **Everything is included** in the Release zip (`dxgi.dll` with built-in Schema v41 definitions, `menyooStuff\names.json` with `9,155` named vehicle mods & `151` weapons, `menyooConfig.ini`, complete English master `en-US.json` + 4 full language packs `menyooStuff\languages\` at `2,995` strings each, starter scripts `menyooStuff\scripts\`, `docs\ADDONS_AND_CUSTOMIZATION_GUIDE.md`, `menyooStuff\Maps\`, 32 studio preview cards with per-item PNG override support, `Install-Menyoo.cmd`, and root **`Uninstall-Menyoo.cmd`**). You can also **drag-and-drop** `dxgi.dll` + `menyooStuff\` straight into your runner/game `.exe` folder manually.
 - **Third-Party `dxgi.dll` Mods (Camera / Ultrawide / ReShade / OptiScaler / Special K):** Any existing non-Menyoo `dxgi.dll` is automatically preserved as **`dxgi_chain.dll`** (or `dxgi.dll.bak`) and chain-loaded on startup so both mods work together, then cleanly restored if you uninstall!
 - **Uninstall:** Double-click **`Uninstall-Menyoo.cmd`** right inside the unzipped Release folder (or inside your game folder) — it auto-detects installed engine folders and cleanly removes `dxgi.dll`, `menyooStuff`, and `Uninstall-Menyoo.cmd` without touching your game files or saves!
 - **Desktop preview (no game):** Run `Install-Menyoo.cmd` and pick **`2`**.

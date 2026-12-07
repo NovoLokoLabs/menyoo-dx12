@@ -2,6 +2,34 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.2.2 — Community Mega-Wave: Combat Walk & 189 NPC Walk Styles, Hold Crouch → Prone, Unlock Vaults/Doors Anytime, Hidden Vehicle Mods (`9,155` Named Parts), Multi-Part Dismemberment, Complete `2,995`-Key `en-US.json` Master Language Pack & `Max Upgrade` Fix
+
+### Schema v41 (`1,157` Built-In Definitions, `9,155` Named Vehicle Mods, `151` Weapons, `2,995 × 5` Language Packs, `201/201` Tests PASS)
+- **Combat Walk / Jog / Sprint & Full Named `Walk & Movement Styles` Submenu (`Player Options` & `Animations, Stances & Carry` — `src/hook.rs`, `src/menu.rs`, `src/trainer.rs`):**
+  - Added **`Combat Walk / Jog / Sprint (Action Mode)`** toggle (`set_ped_using_action_mode_comp` + refcount-balanced `Loco_WorldSituation_InCombat`) enabling true protagonist combat walk, jog, and sprint anytime (armed or unarmed, indoors or outdoors), with lossless restore on OFF and `Reset Everything to Default (Vanilla)`.
+  - Added full **`Walk & Movement Styles`** submenu that auto-discovers all **`189` bipedal human NPC walk archetypes** live (automatically filtering out quadrupeds/animals), supports **`Search Walk Styles...`**, 1-click **`Copy Walk Style from Nearest NPC`**, real `Loco__Archetype` swaps that stick natively without per-frame fighting, and 1-click **`Reset Walk Style to Default (Vanilla)`**.
+- **Hold Crouch → Prone (Commando) & Fixed 5-Stance Enum (`Player Options` & `Animations, Stances & Carry` — `src/hook.rs`, `src/menu.rs`, `src/config.rs`):**
+  - Fixed inverted stance enum (`0=Stand`, `1=Crouch`, `2=Prone/Commando`, `3=Alert/Combat`, `4=Cover/Rest`) routing Stand/Crouch/Prone cleanly through `set_ped_stance_012` + `fn_set_ped_stance` with immediate loco-layer refresh.
+  - Added persisted **`Hold Crouch -> Prone (Commando)`** toggle (`>= 300 ms` hold on `LCtrl` / `C` / Gamepad `L3` enters native Prone instead of Rest; holding again cleanly stands up) plus 1-click **`Go Prone (Commando Crawl)`**.
+- **Open Vaults & Unlock Nearby Doors Anytime (`Misc Options` / World — `src/hook.rs`, `src/menu.rs`):**
+  - Added 1-click **`Unlock & Open Nearby Doors / Vaults (25m)`** and throttled **`Auto-Unlock Nearby Doors & Vaults`** (`12 m` unlock / `3.5 m` auto-swing-away open) clearing all `CDoorSystemData` lock priority layers `0..=11` and swinging vaults, bank gates, and locked interior doors open away from the player.
+- **Hidden Vehicle Mods, 4th Kit Presets (`9,155` Named Parts) & `151` Weapons (`Menyoo Customs` & `Weapon Options` — `src/hook.rs`, `src/menu.rs`, `src/trainer.rs`):**
+  - Added **`Show Hidden / All Mod Categories`** toggle inside `Vehicle LSC Mods` (bypasses the 211-entry curated filter — unlocking up to `389+` categories / `19,372+` items on vehicles, including hidden bumpers, lightbars, turrets, roof racks, and service/police/taxi/military preset composites), plus **`Hidden Kit Presets (Raw)`** from the hidden 4th kit array, **`Apply / Remove Hidden Vehicle Mod by Hash (0x...)`**, and full persistence in `Saved Vehicles`.
+  - Enriched `names.json` with **`9,155` named vehicle mod/preset items** (up from `68`) and **`151` weapons** (adding `Binoculars`, `Camera`, `Fishing Rod`, `Flashlight` via live `CarriedInHand` scanning + 6 distinct Golf Club subtypes).
+- **Unlimited Multi-Part Dismemberment (`Weapon Options` — 100% Data-Only & Reversible — `src/hook.rs`, `src/menu.rs`):**
+  - Added **`Unlimited Multi-Part Dismemberment`** toggle safely bypassing all 3 data limiters (refreshes the `10 s` post-death cutoff on nearby corpses, lowers BSS limb/head thresholds to `1`, and unlocks weapon limb bitmask filters) with 100% lossless restore on OFF and `Reset Everything to Default (Vanilla)`.
+- **`Strip Clothing` Native Base-Body Detail Fix, Infinite Cores Keep-Dirt & Unrestricted Photo-Mode FreeCam (`src/hook.rs`, `src/menu.rs`):**
+  - Fixed the `v3.1.1` `strip_ped_clothes_dynamic` regression: added `metaped_cat_body_detail_extra` protection + live `metaped_lookup_item` category verification + cached `g_metaped_item_catalogs` RAM scan so stripped NPCs populate missing native base-body detail overlays cleanly while strictly rejecting any `bodyuppers`/`bodylowers` overwrites (`0` floating heads, `0` waist seams).
+  - Fixed **`Infinite Cores`** (`apply_ped_replenish_all_cores`) to respect **`God Mode: Keep Dirt / Blood / Wounds`** (tops up `CHealthComponent` directly instead of calling `fn_ped_replenish_silent` so blood, dirt, and wounds stay intact).
+  - Upgraded **`Detached Photo / Drone Cam`** to auto-freeze the player ped while flying (restoring cleanly on exit), widened camera roll to **`±180°`**, and added 1-click **`Photo Mode FreeCam (Freeze World + Free Camera)`**.
+- **`Max Upgrade & Repair (All)` Mach-9 Fix & Smooth `Engine Power Multiplier` (`src/menu.rs`, `src/hook.rs`):**
+  - Stopped `Max Upgrade & Repair (All)` from silently setting global `Engine Power Multiplier = 2.0x` or global Vehicle God Mode across all future cars; rewrote `step_veh_power_boost` to add smooth incremental forward acceleration onto live `(vx, vy, vz)` while preserving vertical velocity `vz` cleanly over hills & jumps.
+- **Complete `en-US.json` Master Language Pack (`2,995` Keys × 5 Languages), Per-Item Preview Guide & Installer Release-ZIP Guard (`config/languages/`, `src/i18n.rs`, `docs/ADDONS_AND_CUSTOMIZATION_GUIDE.md`, `scripts/install.ps1`):**
+  - Shipped a **100% auto-extracted English master language file (`config/languages/en-US.json`, `2,995` keys)** covering every menu title, row label, prompt, and footer description (with `0.00 ms` identity English fast path and zero duplicate `"English"` entry), and brought **`es-ES`, `fr-FR`, `pt-BR`, and `tr-TR`** to **100% (`2,995 / 2,995`) parity**.
+  - Added clear beginner documentation for **per-weapon / per-vehicle / per-ped / per-prop custom `.png` preview packs** in `docs/ADDONS_AND_CUSTOMIZATION_GUIDE.md` and added an upfront Release-ZIP detector in `scripts/install.ps1` (prevents confusing build errors if someone downloads the GitHub Source/SDK ZIP instead of the prebuilt Release ZIP).
+
+---
+
 ## v3.2.1 — Controller `RB + D-Pad Left` Open/Close Hotfix (SDL3/SDL2 vs XInput/WinMM Arbitration)
 
 ### Critical Controller Input Fix (`src/lib.rs`, `proxy/src/lib.rs`)
