@@ -727,6 +727,7 @@ pub enum Action {
     CycleWeaponCategory,
     ClearWeaponSearch,
     GiveLiveWeapon(usize),
+    GiveNativeWeaponDefinition(usize),
     CycleFunGunMode,
     ToggleInfAmmo,
     ToggleNoReload,
@@ -4503,6 +4504,7 @@ impl MenyooState {
                     .map(|v| v.name.clone())
                     .unwrap_or_default();
                 let preset = trainer::SavedCustomVehicle {
+                    native_preset_hash: 0,
                     name: val.to_owned(),
                     hash64: live_hash,
                     model_name,
@@ -10474,6 +10476,19 @@ impl MenyooState {
                         items.push(MenuItem::tag("No Weapons Match Filter", "0 Found".into(), "Clear Weapon Search or change Weapon Category above.", true));
                     }
                 }
+                if self.wep_category_idx == 0 {
+                    let needle=self.weapon_search.to_ascii_lowercase();
+                    let definitions=trainer::native_weapon_definitions();
+                    if !definitions.is_empty() { items.push(MenuItem::sep("---Native Specs, Kits & Equipment---")); }
+                    for (index,entry) in definitions.iter().enumerate() {
+                        if !needle.is_empty() && !entry.name.to_ascii_lowercase().contains(&needle) && !format!("{:08x}",entry.hash32).contains(&needle) {continue;}
+                        items.push(MenuItem::option(&truncate_menu_label(&entry.name,36),Action::GiveNativeWeaponDefinition(index),
+                            "Resolves the actual native definition before submitting a grant. Unavailable definitions are refused; inspect Loadout Status and your inventory.",true).with_preview_spec(PreviewSpec {
+                                kind:PreviewKind::Weapon,title:entry.name.clone(),subtitle:"Native definition; runtime confirmation required".into(),badge:"SPEC / KIT".into(),
+                                exact_slug:slugify(&entry.name),hash_hex:format!("{:08x}",entry.hash32),category_slug:String::new(),
+                            }));
+                    }
+                }
             }
 
             SubmenuId::GravityGun => {
@@ -13896,6 +13911,13 @@ impl MenyooState {
                 self.rescan_live_weapons(false, false);
                 self.current_op = 0;
                 self.clamp_selection(true);
+            }
+            Action::GiveNativeWeaponDefinition(idx) => {
+                if let Some(entry)=trainer::native_weapon_definitions().get(idx) {
+                    if hook::enqueue(MainThreadCmd::GiveWeaponDefinition{kind:entry.kind,hash32:entry.hash32,alternative:entry.alternative}) {
+                        self.push_toast("Armory","Requested","Check Loadout Status and your inventory for the native definition result.",Duration::from_secs(4),false);
+                    }
+                }
             }
             Action::GiveLiveWeapon(idx) => {
                 if let Some(w) = self.live_weapons.get(idx).cloned() {
@@ -21727,6 +21749,7 @@ mod tests {
         s.open_menu();
         assert!(s.saved_vehicles.is_empty());
         let veh = trainer::SavedCustomVehicle {
+            native_preset_hash: 0,
             name: "SearchJumpCar".into(),
             hash64: 0x1122_3344_5566_7788,
             model_name: "search_car".into(),

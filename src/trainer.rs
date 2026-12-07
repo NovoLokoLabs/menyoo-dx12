@@ -59,6 +59,8 @@ pub struct WeatherCatalogEntry {
 /// Persistent custom vehicle preset saved to `menyooStuff/Vehicles/<name>.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedCustomVehicle {
+    /// Exact native vehicle definition, applied during managed creation; zero for custom builds.
+    pub native_preset_hash: u32,
     pub name: String,
     pub hash64: u64,
     pub model_name: String,
@@ -491,7 +493,7 @@ pub struct LoadOutWeapon {
     pub vtable: u64,
     pub pad08: u64,
     pub condition: u64,
-    pub pad18: u32,
+    pub item_hash32: u32,
     pub weapon_hash32: u32,
     pub alt_hash32: u32,
     pub ammo: u32,
@@ -503,6 +505,42 @@ pub struct LoadOutWeapon {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Vec4A(pub [f32; 4]);
+#[derive(Clone,Debug)]
+pub struct NativeWeaponDefinition { pub name:String,pub kind:u8,pub hash32:u32,pub alternative:u32 }
+pub fn native_weapon_definitions()->&'static [NativeWeaponDefinition] {
+    static ENTRIES:std::sync::OnceLock<Vec<NativeWeaponDefinition>>=std::sync::OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let text=std::fs::read_to_string(crate::config::resolve_stuff_dir().join("native-weapon-catalogue.tsv")).unwrap_or_default();
+        parse_native_weapon_definitions(&text)
+    })
+}
+fn parse_native_weapon_definitions(text:&str)->Vec<NativeWeaponDefinition> {
+    text.lines().skip(1).take(1024).filter_map(|line| {
+        let cells:Vec<_>=line.split('\t').collect();if cells.len()!=4 || cells[0].trim().is_empty() {return None;}
+        let kind=cells[1].parse::<u8>().ok()?;if kind>3 {return None;}
+        let hash32=u32::from_str_radix(cells[2].trim_start_matches("0x"),16).ok()?;
+        let alternative=u32::from_str_radix(cells[3].trim_start_matches("0x"),16).ok()?;
+        (hash32!=0).then(||NativeWeaponDefinition{name:cells[0].to_owned(),kind,hash32,alternative})
+    }).collect()
+}
+pub fn native_weapon_definition_present(base:u64,rvas:&RvaTable,kind:u8,hash:u32)->bool {
+    if base==0 || hash==0 {return false;}
+    let global=match kind {0=>rvas.item_info_table,1=>rvas.weapon_info_table,2=>0x999f118,_=>return false};
+    if global==0 {return false;}
+    let Some(table)=safe_read::<u64>((base+global) as usize).filter(|&p|p>0x10000) else {return false;};
+    let Some(relative)=safe_read::<u64>((base+rvas.item_info_base) as usize).filter(|&p|p>0x10000) else {return false;};
+    let Some(count)=safe_read::<u32>((table+0x14) as usize).filter(|&n|n<=32768) else {return false;};
+    let Some(offsets)=safe_read::<u64>((table+0x18) as usize).filter(|&p|p>0x10000) else {return false;};
+    for index in 0..count {
+        let Some(offset)=safe_read::<u32>((offsets+u64::from(index)*4) as usize) else {return false;};
+        if offset==0 {continue;}
+        let info=relative+u64::from(offset);
+        if safe_read::<u32>((info+0x20) as usize)==Some(hash) {
+            return kind==0 || safe_read::<u8>((info+0x19) as usize)==Some(1);
+        }
+    }
+    false
+}
 
 /// 16-byte-aligned entity script handle (`[u64; 2]`) required by `vmovdqa` task/relationship natives.
 #[repr(C, align(16))]
@@ -10491,6 +10529,9 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         veh.disable_clone_key,
         veh.disable_tracker,
     );
+    let json = if veh.native_preset_hash != 0 {
+        json.replacen("{", &format!("{{\n  \"native_preset_hash\": \"0x{:08x}\",", veh.native_preset_hash), 1)
+    } else { json };
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
@@ -10566,6 +10607,7 @@ pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVe
     let paint_ids = parse_json_u8_array4(&text, "paint_ids")
         .unwrap_or([paint_preset_idx.min(255) as u8, 0, 0, 0]);
     Some(SavedCustomVehicle {
+        native_preset_hash: parse_json_hex(&text,"native_preset_hash").unwrap_or(0) as u32,
         name: extract_json_str(&text, "name").unwrap_or_else(|| name.to_owned()),
         hash64: parse_json_hex(&text, "hash64").unwrap_or(0),
         model_name: extract_json_str(&text, "model_name").unwrap_or_default(),
@@ -11077,6 +11119,15 @@ pub fn save_part_preset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn native_loadout_descriptor_distinguishes_item_spec_and_kit_abi() {
+        assert_eq!(std::mem::size_of::<LoadOutWeapon>(),0x30);
+        assert_eq!(std::mem::offset_of!(LoadOutWeapon,item_hash32),0x18);
+        assert_eq!(std::mem::offset_of!(LoadOutWeapon,weapon_hash32),0x1c);
+        assert_eq!(std::mem::offset_of!(LoadOutWeapon,alt_hash32),0x20);
+        let text="name\tkind\thash\talternative\nKit\t2\t0x1234\t0x5678\nBad\t9\t0x12\t0\nBadHex\t1\txyz\t0\nZero\t0\t0\t0\nEquipment\t3\t0x42\t0x43\n";
+        let rows=parse_native_weapon_definitions(text);
+        assert_eq!(rows.len(),2);assert_eq!(rows[0].kind,2);assert_eq!(rows[0].alternative,0x5678);assert_eq!(rows[1].kind,3);
+    }
 
     #[test]
     fn optional_ambient_voice_getter_loads_without_changing_legacy_profiles() {
@@ -11150,6 +11201,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let veh = SavedCustomVehicle {
+            native_preset_hash: 0x12345678,
             name: "Neon Coupe Build".into(),
             hash64: 0x1122_3344_5566_7788,
             model_name: "coupe_turbo".into(),
@@ -11183,6 +11235,7 @@ mod tests {
         assert_eq!(list_saved_vehicles(&dir), vec!["Neon Coupe Build"]);
         let loaded_v = load_custom_vehicle(&dir, "Neon Coupe Build").expect("load custom vehicle");
         assert_eq!(loaded_v.hash64, veh.hash64);
+        assert_eq!(loaded_v.native_preset_hash,0x12345678);
         assert_eq!(loaded_v.model_name, "coupe_turbo");
         assert_eq!(loaded_v.primary_rgb, veh.primary_rgb);
         assert_eq!(loaded_v.secondary_rgb, veh.secondary_rgb);
@@ -12278,6 +12331,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("menyoo_v313_saved_veh_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let full = SavedCustomVehicle {
+            native_preset_hash: 0,
             name: "ApexGT_v313".into(),
             hash64: 0xDEAD_BEEF_0001_0002,
             model_name: "apex_gt".into(),

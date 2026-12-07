@@ -197,6 +197,7 @@ pub enum MainThreadCmd {
     SetSeatbelt(bool),
     SetIgnoredByAll(bool),
     GiveWeapon { hash32: u32, award_hash32: u32, ammo_award_hash32: u32, equip: bool },
+    GiveWeaponDefinition { kind:u8,hash32:u32,alternative:u32 },
     GiveLoadout(u32),
     SetWeaponInfAmmo(bool),
     SetWeaponNoReload(bool),
@@ -1022,6 +1023,8 @@ enum VehPostSpawn {
     GhostPreview(u64),
     SavedCustom,
 }
+#[path = "vehicle_variants.rs"]
+mod vehicle_variants;
 
 #[derive(Clone, Copy, Debug)]
 struct PendingSpawn {
@@ -4329,7 +4332,7 @@ pub fn spawn_success_count() -> u64 {
 }
 
 pub fn has_pending_spawn() -> bool {
-    HAS_PENDING_SPAWN.load(Ordering::Relaxed) || HAS_PENDING_VEH_DROP.load(Ordering::Relaxed)
+    HAS_PENDING_SPAWN.load(Ordering::Relaxed) || HAS_PENDING_VEH_DROP.load(Ordering::Relaxed) || vehicle_variants::pending()
 }
 
 pub fn active_loop_mask() -> u64 {
@@ -6310,7 +6313,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
 
     let loops = LOOP_MASK.load(Ordering::Relaxed);
-    let pending_spawn = HAS_PENDING_SPAWN.load(Ordering::Relaxed);
+    let pending_spawn = HAS_PENDING_SPAWN.load(Ordering::Relaxed) || vehicle_variants::pending();
     let pending_veh_drop = HAS_PENDING_VEH_DROP.load(Ordering::Relaxed);
     let pending_veh_warp = HAS_PENDING_VEH_WARP.load(Ordering::Relaxed);
     let pending_hands_up = HAS_PENDING_HANDS_UP.load(Ordering::Relaxed);
@@ -6557,6 +6560,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
 
     // 1. Drain one-shot queued commands first.
+    vehicle_variants::step(base, &rvas);
     let t_cmd0 = Instant::now();
     for cmd in batch {
         run_cmd_on_main_thread(base, &rvas, cmd);
@@ -7117,23 +7121,6 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
     0
 }
 
-fn restore_ped_health_without_washing(base: u64, rvas: &RvaTable, ped: u64) {
-    if let Some((cur, max)) = read_ped_health(base, rvas, ped)
-        && cur > 0.0
-        && cur < max
-        && rvas.fn_health_comp_set_health != 0
-    {
-        let get: extern "system" fn(u64, u8) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
-        let hc = get(ped, 0);
-        if hc > 0x10000 {
-            let set: extern "system" fn(u64, f32, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
-            set(hc, max, 0);
-        }
-    }
-}
-
 fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -7142,14 +7129,8 @@ fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
     if comp > 0x10000 {
         DIAG_PED_PROOF_COMP.store(comp, Ordering::Relaxed);
     }
-    if enable {
-        restore_ped_health_without_washing(base,rvas,ped);
-        if rvas.fn_ped_replenish_armor != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
-            f(ped);
-        }
-    }
+    // Protection is independent of healing. Health/armor setters dispatch engine
+    // observers and can clear visible damage even without an explicit wash call.
 }
 
 fn apply_vehicle_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
@@ -8417,6 +8398,14 @@ fn finish_vehicle_spawn_now(
     warp_inside: bool,
     post: Option<VehPostSpawn>,
 ) -> bool {
+    if matches!(post, Some(VehPostSpawn::SavedCustom)) {
+        let preset = PENDING_SAVED_VEH_POST.lock().ok().and_then(|v| v.clone());
+        if let Some(preset) = preset && preset.native_preset_hash != 0 {
+            let accepted = vehicle_variants::start(base,rvas,hash64,preset.native_preset_hash,warp_inside);
+            if accepted { if let Ok(mut v)=PENDING_SAVED_VEH_POST.lock() { *v=None; } }
+            return accepted;
+        }
+    }
     if keep_prev {
         let _ = trainer::detach_last_spawned_vehicle(base, rvas);
     } else if rvas.cheat_vehicle_handle != 0
@@ -8780,6 +8769,17 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_seatbelt(base, rvas, on, loops);
         }
         MainThreadCmd::SetIgnoredByAll(on) => apply_ignored_by_all(base, rvas, on),
+        MainThreadCmd::GiveWeaponDefinition {kind,hash32,alternative} => {
+            cancel_weapon_loadout();
+            let kinds: &[u8]=if kind==3 {&[1,2,0]} else {std::slice::from_ref(&kind)};
+            let resolved=kinds.iter().find_map(|&kind| [hash32,alternative].into_iter().find(|&hash|trainer::native_weapon_definition_present(base,rvas,kind,hash)).map(|hash|(kind,hash)));
+            let Some((kind,hash))=resolved else {set_loadout_status("Native weapon definition is unavailable in this build.".into());return;};
+            let mut descriptor=trainer::LoadOutWeapon::default();
+            match kind {0=>descriptor.item_hash32=hash,1=>descriptor.weapon_hash32=hash,2=>descriptor.alt_hash32=hash,_=>return}
+            let tx=give_weapon_descriptors_batch(base,rvas,&[descriptor]);
+            set_loadout_status(if tx!=0 {format!("Native weapon request 0x{hash:08X} submitted; check inventory and variant.")}
+                else {format!("Native weapon request 0x{hash:08X} refused.")});
+        }
         MainThreadCmd::GiveWeapon {
             hash32,
             award_hash32,
@@ -11859,7 +11859,11 @@ fn add_weapon_via_wep_inv(base: u64, rvas: &RvaTable, inv: u64, weapon_hash32: u
 /// using Engine's own `CInventory::CreateBatchTx` -> `CLoadOutWeapon::AddToTx` -> `CInventory::SubmitBatchTx`
 /// pipeline — completely bypassing `CInventoryAwardDatabase` shop/entitlement gating!
 fn give_weapons_batch_native(base: u64, rvas: &RvaTable, weapon_hashes: &[u32]) -> u32 {
-    if weapon_hashes.is_empty()
+    let descriptors:Vec<_>=weapon_hashes.iter().filter(|&&hash|hash!=0).map(|&hash|trainer::LoadOutWeapon {item_hash32:hash,..Default::default()}).collect();
+    give_weapon_descriptors_batch(base,rvas,&descriptors)
+}
+fn give_weapon_descriptors_batch(base:u64,rvas:&RvaTable,descriptors:&[trainer::LoadOutWeapon])->u32 {
+    if descriptors.is_empty()
         || rvas.fn_inv_create_batch_tx == 0
         || rvas.fn_loadout_weapon_add_to_tx == 0
         || rvas.fn_inv_submit_batch_tx == 0
@@ -11894,18 +11898,9 @@ fn give_weapons_batch_native(base: u64, rvas: &RvaTable, weapon_hashes: &[u32]) 
         u8,
         u32,
     ) = unsafe { std::mem::transmute((base + rvas.fn_loadout_weapon_add_to_tx) as usize) };
-    for &h in weapon_hashes {
-        if h == 0 {
-            continue;
-        }
-        let lo = trainer::LoadOutWeapon {
-            weapon_hash32: h,
-            ammo: 0,
-            flags: 0,
-            ..Default::default()
-        };
+    for lo in descriptors {
         let mut out_entry = [0u8; 0x20];
-        add_wep(&lo, ped, 0, &mut out_entry, batch_tx, 1, reason);
+        add_wep(lo, ped, 0, &mut out_entry, batch_tx, 1, reason);
         WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
     }
     let batch_cnt = trainer::safe_read::<u32>((batch_tx + 0x16c) as usize).unwrap_or(0);
@@ -17841,12 +17836,8 @@ fn apply_ped_replenish_all_cores(base: u64, rvas: &RvaTable) {
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
         return;
     };
-    restore_ped_health_without_washing(base,rvas,ped);
-    if rvas.fn_ped_replenish_armor != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
-        f(ped);
-    }
+    // Infinite cores must not silently heal or restore armor: that can reset blood
+    // through health-change observers. Manual healing/cleaning remains explicit.
     // 1. Metabolism / fatigue timer reset (verified from engine replenish helper)
     if rvas.fn_get_ped_metabolism_comp != 0 {
         let get_m: extern "system" fn(u32) -> u64 =
