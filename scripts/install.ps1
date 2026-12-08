@@ -233,7 +233,7 @@ function Ensure-Built {
         Write-Host ""
         Write-Host "   Starting with v3.1.9+, the public GitHub repo contains ONLY the open-source" -ForegroundColor Gray
         Write-Host "   Plugin SDK, scripts, languages & installer — 'dxgi.dll' is prebuilt inside:" -ForegroundColor Gray
-        Write-Host "     -> Menyoo-DX12-v3.2.3-Windows-x64.zip  (no Rust/Cargo required!)" -ForegroundColor Cyan
+        Write-Host "     -> Menyoo-DX12-v3.2.4-Windows-x64.zip  (no Rust/Cargo required!)" -ForegroundColor Cyan
         Write-Host "     -> $releasesUrl" -ForegroundColor Cyan
         Write-Host ""
         if (-not $NonInteractive) {
@@ -242,7 +242,7 @@ function Ensure-Built {
                 try { Start-Process $releasesUrl } catch {}
             }
         }
-        throw "Missing prebuilt dxgi.dll in '$RepoRoot'. Download 'Menyoo-DX12-v3.2.3-Windows-x64.zip' from $releasesUrl and extract it before running Install-Menyoo.cmd."
+        throw "Missing prebuilt dxgi.dll in '$RepoRoot'. Download 'Menyoo-DX12-v3.2.4-Windows-x64.zip' from $releasesUrl and extract it before running Install-Menyoo.cmd."
     }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         if ($RequirePreview) {
@@ -266,7 +266,7 @@ function Ensure-Built {
             Write-Host "[Ready] Using existing dxgi.dll (no Rust required)." -ForegroundColor Green
             return $bins
         }
-        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.2.3-Windows-x64.zip)? Download the prebuilt Release zip from https://github.com/joeplenty/menyoo-dx12/releases/latest."
+        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.2.4-Windows-x64.zip)? Download the prebuilt Release zip from https://github.com/joeplenty/menyoo-dx12/releases/latest."
     }
     Write-Host "[Build] Building dxgi.dll + menyoo-preview.exe (cargo build --release)..." -ForegroundColor Green
     Push-Location $RepoRoot
@@ -957,19 +957,22 @@ function Get-LauncherMenuPs1Candidates([string]$TargetDir) {
     $out = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     if (-not $TargetDir -or (-not (Test-Path -LiteralPath $TargetDir -PathType Container))) { return @() }
-    $dirs = @($TargetDir)
-    $leaf = Split-Path -Leaf $TargetDir
-    if ($leaf -match '^(bin|engine|app|runtime|x64)$') {
-        $parent = Split-Path -Parent $TargetDir
-        if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) {
-            $dirs += $parent
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $dirs.Add($TargetDir)
+    $parent = Split-Path -Parent $TargetDir
+    if ($parent -and $parent.Length -gt 3 -and (Test-Path -LiteralPath $parent -PathType Container)) {
+        try { $parentNorm = (Resolve-Path -LiteralPath $parent).Path } catch { $parentNorm = $parent }
+        if (-not $parentNorm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $dirs.Add($parentNorm)
         }
     }
     foreach ($d in $dirs) {
-        $cand = Join-Path $d "menu.ps1"
-        if (Test-Path -LiteralPath $cand -PathType Leaf) {
-            try { $norm = (Resolve-Path -LiteralPath $cand).Path } catch { $norm = $cand }
-            if ($seen.Add($norm)) { $out.Add($norm) }
+        foreach ($scriptName in @("menu.ps1", "launch.ps1", "start.ps1")) {
+            $cand = Join-Path $d $scriptName
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                try { $norm = (Resolve-Path -LiteralPath $cand).Path } catch { $norm = $cand }
+                if ($seen.Add($norm)) { $out.Add($norm) }
+            }
         }
     }
     return @($out)
@@ -1021,13 +1024,18 @@ function Protect-LauncherMenuPs1Dxgi([string]$TargetDir, [string]$StuffDir) {
                 return $false
             }
 
-            # Find every command or [System.IO.File]::Delete(...) call that deletes dxgi.dll.
+            # Find every command, pipeline delete, or [System.IO.File]::Delete(...) call that deletes dxgi.dll.
             $hits = New-Object System.Collections.ArrayList
             foreach ($cmd in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
                 $cmdName = $cmd.GetCommandName()
                 if ($cmdName -and ($cmdName -match '^(?i)(Remove-Item|Microsoft\.PowerShell\.Management\\Remove-Item|ri|del|rm|erase)$')) {
                     if (& $targetsDxgi $cmd.Extent.Text) {
                         [void]$hits.Add($cmd.Extent)
+                    } elseif (($cmd.Parent -is [System.Management.Automation.Language.PipelineAst]) -and
+                              ($cmd.Parent.PipelineElements.Count -ge 2) -and
+                              ($cmd.Parent.PipelineElements[-1] -eq $cmd) -and
+                              (& $targetsDxgi $cmd.Parent.Extent.Text)) {
+                        [void]$hits.Add($cmd.Parent.Extent)
                     }
                 }
             }
@@ -1375,13 +1383,15 @@ if exist "%~dp0ultrawide\dxgi.dll.disabled" if not exist "%~dp0ultrawide\dxgi.dl
     ren "%~dp0ultrawide\dxgi.dll.disabled" "dxgi.dll"
     echo Restored ultrawide\dxgi.dll from disabled state.
 )
-if exist "%~dp0menu.ps1.menyoo.bak" (
-    move /y "%~dp0menu.ps1.menyoo.bak" "%~dp0menu.ps1" >nul
-    echo Restored original menu.ps1 from backup.
-)
-if exist "%~dp0..\menu.ps1.menyoo.bak" if exist "%~dp0menyooStuff\.menyoo_patched_menu_ps1" (
-    move /y "%~dp0..\menu.ps1.menyoo.bak" "%~dp0..\menu.ps1" >nul
-    echo Restored original parent menu.ps1 from backup.
+for %%S in (menu.ps1 launch.ps1 start.ps1) do (
+    if exist "%~dp0%%S.menyoo.bak" (
+        move /y "%~dp0%%S.menyoo.bak" "%~dp0%%S" >nul
+        echo Restored original %%S from backup.
+    )
+    if exist "%~dp0..\%%S.menyoo.bak" if exist "%~dp0menyooStuff\.menyoo_patched_menu_ps1" (
+        move /y "%~dp0..\%%S.menyoo.bak" "%~dp0..\%%S" >nul
+        echo Restored original parent %%S from backup.
+    )
 )
 if exist "%~dp0menyooStuff" rmdir /s /q "%~dp0menyooStuff"
 echo Done! Menyoo DX12 removed cleanly (your game files and saves were not touched).

@@ -1,5 +1,5 @@
 {
-  "schema_version": 42,
+  "schema_version": 43,
   "notes": "Cleanroom external RVA schema template (Schema v38.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
   "globals": {
     "local_player_ped": "0x0",
@@ -1194,7 +1194,12 @@
     "set_ped_timer": "0x0",
     "is_using_action_mode_condition": "0x0",
     "get_phys_vel_comp": "0x0",
-    "get_phys_velocity_inner": "0x0"
+    "get_phys_velocity_inner": "0x0",
+    "get_veh_perf_mod_comp": "0x0",
+    "ped_apply_scale_metab_inner": "0x0",
+    "get_entity_render_comp": "0x0",
+    "get_ped_combat_slot2a": "0x0",
+    "temp_apply_delta_with_hud": "0x0"
   },
   "builtin_cheat_vehicles": [],
   "veh_mod_categories": {

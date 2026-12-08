@@ -2,6 +2,31 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.2.4 — Massive Community Bug-Fix Wave: DualSense Bluetooth, 8BitDo & Hall-Effect Anti-Scroll, Launcher `launch.ps1` Guard, Zero-Bounce Tire Grip, Head-Scale Hat/Food Fix, Clubs Weapons Unlock, Visible Co-Op Peers, Karma / Irredeemable, Persistent Favourites & Simplified Chinese (`zh-CN`)
+
+### Schema v43 (`1,192` Built-In Definitions, `3,166 × 6` Language Packs, Zero Static `d3d12.dll` Import, `218/218` Tests PASS)
+- **DualSense Bluetooth Detection Fix (Issues `#29`, `#4` — `proxy/src/lib.rs`, `src/lib.rs`):**
+  - Fixed DualSense Windows Bluetooth extended Report `0x31` (78 B) header check (real BT input reports carry `(seq << 4) | 0x01`, not output flag `0x02`), widened HID path classification to 384 chars, added `CreateFileA` + `HidD_GetInputReport` + `hidapi.dll` hooks, recognized Bluetooth DualSense/DS4 WinMM PIDs even under generic Windows names, and added one-shot `Controller detected:` logging to `menyoo_proxy.log`.
+- **8BitDo Ultimate 2C 1000 Hz & Hall-Effect Keyboard Anti-Scroll Fix (Issues `#26`, `#12` — `src/lib.rs`):**
+  - Skipped ALL `PAD_KIND_XBOX` & `PAD_KIND_GENERIC` WinMM mirrors whenever any XInput controller is connected (stopping duplicate 8BitDo/GameSir WinMM polling), rejected Hall-effect analog keyboards (`Keychron`, `Wooting`, `< 6`-button HID devices) + all-zero idle WinMM phantoms, and added a 24 ms controller contact-bounce debounce.
+- **Launcher `launch.ps1` Protection, `F7` Host Conflict Fix, Zero Static `d3d12.dll` Import & Linux POSIX ZIP (Issues `#21`, `#22`, `#17`, `#5` — `scripts/install.ps1`, `scripts/package-release.ps1`, `proxy/src/lib.rs`, `src/d3d12_quad.rs`):**
+  - Extended `Install-Menyoo.cmd` (`scripts/install.ps1`) AST-validated `dxgi.dll` delete-protection (with `.menyoo.bak` backup & automatic `Uninstall-Menyoo.cmd` restore) to guard **`launch.ps1`**, **`menu.ps1`**, and **`start.ps1`** in both the target folder and parent folder — fixing 3.0 launchers that silently deleted `dxgi.dll` on boot.
+  - Added `PeekMessageW`/`PeekMessageA` open-key swallowing + full key-up suppression so pressing `F7` opens Menyoo cleanly without toggling host camera modes, hardened Streamline/MFG multi-swapchain resolution + `base_scan` retry, eliminated `dxgi.dll`'s static `d3d12.dll` boot import (`D3D12SerializeRootSignature` now resolves dynamically via `GetProcAddress`), and switched Release ZIP packaging to strict POSIX `/` forward slashes for Linux/Steam Deck extractors (`0` backslashes).
+- **Zero-Bounce Tire Grip Multiplier (Issue `#33` — `src/hook.rs`, `src/trainer.rs`):**
+  - Removed the legacy axle-suspension vector overwrite (`write_vehicle_axle_grip`) that caused rhythmic ~0.5 s idle wheel shaking/bouncing; Tire Grip Multiplier & Drift Mode now write real Pacejka friction delta (`mult - 1.0`) directly into `CVehiclePerfModComp` (`0.00000 m` idle bounce verified live at 4K!).
+- **Character Height Head-Shrink Fix on Hat / Food / Outfit Changes (Issue `#34` — `src/hook.rs`, `src/trainer.rs`):**
+  - Added MetaPed drawable/bone-list rebuild & food `AnimScene` temp-override detection calling `ped_apply_scale_metab_inner` directly so head, hat, and body remain 100% proportionally scaled after equipping hats, changing outfits, or buying food, and preserved gender-calibrated `cm` height readback (`1.82 m` reference).
+- **`Allow Weapons Everywhere` (Clubs / Interiors) & `Hurt Protected NPCs` Fix (Issue `#32` — `src/hook.rs`, `src/trainer.rs`):**
+  - Switched `clear_player_combat_disable_flags` to real ECS `CPlayerInfo`, cleared `DISABLE_PLAYER_FIRING`, interior walk/jog speed caps, `GetControl` locks, `CPedWeaponComp` locks (preserving active `Combat Walk` action mode!), full `ePedWeaponResetFlags` (`0x3C`), `slot 0x2a` interior locks, and expanded `Hurt Protected NPCs` scan cap from `16 -> 64` NPCs every `4` ticks for crowded clubs.
+- **Co-Op v3 Visible Remote Player Body, Vehicle Deduplication & Proximity Traffic Sync Fix (Issue `#30` — `src/hook.rs`, `src/coop.rs`, `src/menu.rs`):**
+  - Fixed remote protagonist peer peds spawning invisible (now runs variation init before `add_ped_to_world` + live MetaPed outfit build — live-verified 100% visible, clothed, shadow-casting peer + 3D nametag!), added nearby unoccupied same-model vehicle adoption to stop car duplication, and made `Proximity Traffic & NPC Sync` auto-disable `Empty World` cleanly.
+- **Karma / Temperament (`"Irredeemable"` Status) Upgrade (Issue `#20` — `src/hook.rs`, `src/menu.rs`):**
+  - Widened raw score range & tier probe to `[-10000, +10000]`, added instant HUD notification, and added 1-click **`Clear Irredeemable (Reset +25 Clean)`** and **`Set Irredeemable (Tier 0)`** buttons.
+- **Community PR Upgrades — Simplified Chinese (`zh-CN`), Toast Localization, Persistent Menu Favourites & Cash Toast Clarity (PRs `#28`, `#15`, `#24` — `config/languages/zh-CN.json`, `src/render.rs`, `src/menu.rs`):**
+  - Added full **`Simplified Chinese (简体中文 / zh-CN)`** language pack (bringing all **6** packs `en-US`, `es-ES`, `fr-FR`, `pt-BR`, `tr-TR`, `zh-CN` to **`3,166 / 3,166` 100% parity**), routed toast notifications through `i18n::tr()`, added persistent **`Favourites`** (`menyooStuff\MenuFavourites.tsv`) right under Global Menu Search, and clarified Cash-Add live transaction toasts.
+
+---
+
 ## v3.2.3 — Full Combat Jog/Sprint & NPC Walk Styles Fix, Per-Scenario First-Person X/Y/Z & FOV (Both Modes) + Vehicle Braking/Accel Camera Shift, True 4K Monitor Support & Timed Randomizer Hub
 
 ### Schema v42 (`1,187` Built-In Definitions, `3,118 × 5` Language Packs, `211/211` Tests PASS)
