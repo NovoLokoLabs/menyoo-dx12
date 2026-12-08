@@ -1,5 +1,13 @@
 # Vehicle and weapon information cards
 
+> **Integration proposal for the current closed core.** This contribution ships
+> the card pack, indexes and preparation tools. The behavior below describes the
+> intended full-card feature, previously implemented in the older open core; it
+> is not present in released v3.2.3 merely by installing these assets. See
+> [Maintainer integration](INFO_CARDS_INTEGRATION.md) for the required renderer,
+> selection and packaging work. Current SDK v2 cannot draw these image cards.
+
+
 Optional portrait PNGs can replace the floating thumbnail for an individual
 vehicle or weapon. A card can contain a picture, manufacturer, class, seats,
 stats, price and variant badges: those details are part of the PNG, not values
@@ -7,7 +15,7 @@ read from or written to the game. The feature makes no additional game calls.
 
 The bundled pack contains 600 vehicle cards and 207 weapon cards. The source
 installer copies `assets/Cards` into `menyooStuff/Cards`. For manual installation,
-copy that folder yourself. Turn on **Show Item Preview PNGs** to display them.
+copy that folder yourself. The intended integration uses **Show Item Preview PNGs** to display them.
 
 The Pulsebike picture comes from a contributor-supplied gameplay screenshot.
 The 68 incomplete online model renders were withdrawn after visual review;

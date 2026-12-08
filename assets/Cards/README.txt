@@ -6,7 +6,9 @@ layout and card generation were prepared for that trainer and adapted here.
 The original image creators and depicted game content retain their rights;
 this pack is not claimed as original vehicle/weapon artwork by NovoLokoLabs.
 
-600 vehicle PNGs; 207 weapon PNGs. Optional: enable Show Item Preview PNGs.
+600 vehicle PNGs; 207 weapon PNGs. Proposed integration uses Show Item Preview PNGs.
+Full portrait rendering requires maintainer changes to the current closed core;
+copying Cards alone into a released build does not enable that renderer.
 index.txt files provide 1198 vehicle aliases and 392 weapon aliases. PNGs are
 content-addressed to avoid duplicate artwork for aliases.
 
