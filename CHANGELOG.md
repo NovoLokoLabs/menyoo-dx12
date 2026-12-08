@@ -2,6 +2,27 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.2.3 — Full Combat Jog/Sprint & NPC Walk Styles Fix, Per-Scenario First-Person X/Y/Z & FOV (Both Modes) + Vehicle Braking/Accel Camera Shift, True 4K Monitor Support & Timed Randomizer Hub
+
+### Schema v42 (`1,187` Built-In Definitions, `3,118 × 5` Language Packs, `211/211` Tests PASS)
+- **Combat Walk / Jog / Sprint & Named NPC Walk Styles — Jogging & Sprinting Fix (`Player Options` & `Walk & Movement Styles`):**
+  - Fixed the player-only locomotion condition gate & decay timer (`set_player_action_mode_timer` + Ped Timers `0x24`/`0x2d` via ECS `CPlayerInfo`) so **`Combat Walk / Jog / Sprint (Action Mode)`** now passes full action-mode locomotion evaluation continuously while walking, jogging, and sprinting, with 100% lossless restore on OFF and `Reset Everything to Default (Vanilla)`.
+  - Added a lazy, zero-boot-overhead `IsNPC` ConditionTree eval-context bridge (patched ONLY while a custom NPC walk style is active, and 100% restored on reset) so NPC-gated locomotion branches evaluate cleanly on the player while preserving full player controls.
+  - Upgraded `Walk & Movement Styles` with live gait-coverage inspection (`[Jog+Sprint]` vs `[Walk]` badges), a **`Show Full Jog/Sprint Styles Only`** filter toggle, and the **`Combat Walk / Jog / Sprint (Action Mode)`** toggle right at the top of the Walk Styles menu.
+- **Per-Scenario First-Person Camera Profiles (BOTH Modes!) + Vehicle Braking / Accel Camera Shift (`First-Person & Camera` -> `First-Person Profiles`):**
+  - Added independent **`X / Y / Z` offsets and vertical `FOV`** for all **4 live gameplay scenarios** — **Walking (Unarmed)**, **Holding Weapon (Armed)**, **Aiming (ADS — KBM RMB & Controller LT Lock-On)**, and **Driving (In Vehicle)** — separately configurable for **BOTH** **`Native First-Person`** AND **`First-Person Mode`**, with smooth exponential transition blending and full `menyooConfig.ini` persistence.
+  - Added **`Vehicle Braking / Accel Camera Shift`** (critically-damped longitudinal inertia camera shift when braking suddenly or accelerating quickly, with customizable Braking Forward Shift, signed Acceleration Shift, Smoothness/Damping, **`Forward Surge`** & **`Realistic G-Force`** quick presets, and optional 3rd-person driving toggle).
+- **True 4K Monitor Support (`Settings` -> `Display & 4K Support`):**
+  - Added live swapchain detection (`3840x2160 (4K UHD) | SDR/HDR10/scRGB`), persisted **`Menu UI Scale`** (`75%`–`140%` scaling panel, fonts, icons, search button & mouse hitboxes together) plus 1-click **`Compact 4K Desktop (85%)`**, **`Standard (100%)`**, **`Large 4K TV (120%)`**, and **`Couch 4K TV (135%)`** presets.
+  - Upgraded the DirectX 12 overlay shader with **premultiplied-safe 5-tap RCAS `4K Crisp Edge Scaling`** (`Auto (>1080p)` / `Always ON` / `OFF`, `< 0.02 ms` GPU cost, `0` extra VRAM), **`Aspect-Safe Scaling (Ultrawide/4K)`** with exact inverse mouse coordinate mapping, and **`HDR UI Brightness`** (`100–400 nits` paper-white gain for 4K HDR10/scRGB displays).
+- **Upgraded `Randomizer & Rainbomizer` Hub & `Timed Randomizer Events`:**
+  - Promoted the main-menu entry to **`Randomizer & Rainbomizer`**, adding a 1-click **`Full Rainbomizer (All ON / OFF)`** master switch, **`Randomize Weapon on Every Shot`**, and 1-click **`Randomize Current Vehicle (Mods+Paint)`** (also available in `Menyoo Customs`).
+  - Added **`Timed Randomizer Events (Chaos Timer)`** (`10s`–`60s` interval, `Trigger Random Event Now`, sleek top-center **Neon Countdown Bar** HUD when active, `0.00 ms` when OFF) featuring **20 RAM-safe, 100% auto-reversible live effects** (Vehicle Mods+Paint, Street Vehicle Swap, Random Weapon, Ped+Outfit, Walk Style, Traffic Colors, NPC Outfits, Weather+Wind, Sky Burst, Time Jump, Moon Gravity, Fast-Mo, Bullet Time, Super Jump, Launch Traffic, Arm NPCs, Drunk Vision, Tiny/Giant Scale, Meteor Burst, and Mayhem Traffic Surge).
+- **Language Pack Parity (`3,118` Keys × 5 Languages):**
+  - Updated **`en-US`, `es-ES`, `fr-FR`, `pt-BR`, and `tr-TR`** to **`3,118 / 3,118` (100%) parity** covering every new menu title, setting, HUD bar, and footer description.
+
+---
+
 ## v3.2.2 — Community Mega-Wave: Combat Walk & 189 NPC Walk Styles, Hold Crouch → Prone, Unlock Vaults/Doors Anytime, Hidden Vehicle Mods (`9,155` Named Parts), Multi-Part Dismemberment, Complete `2,995`-Key `en-US.json` Master Language Pack & `Max Upgrade` Fix
 
 ### Schema v41 (`1,157` Built-In Definitions, `9,155` Named Vehicle Mods, `151` Weapons, `2,995 × 5` Language Packs, `201/201` Tests PASS)
