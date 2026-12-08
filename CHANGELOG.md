@@ -2,6 +2,30 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.3.0 — Multiplayer v4: 6-Char Room Codes & Relay, Story Mode Co-Op, Smooth Velocity-Blended Sync, Real PvP, Off-Screen Friend Compass, Live Chat `[T]` & Fun Party Modes
+
+### Schema v44 (`1,256` Built-In Definitions, `3,307 × 6` Language Packs, Zero Static `d3d12.dll` Import, `239/239` Workspace Tests PASS)
+- **6-Character Room Codes, Built-In Local Relay & Standalone `menyoo-relay.exe` (`crates/menyoo-mp-proto`, `crates/menyoo-relay`, `src/coop.rs`, `src/menu.rs`):**
+  - Added two zero-dependency workspace crates: **`menyoo-mp-proto`** (`#![no_std]` + `alloc` + C99 header `include/menyoo_mp_proto.h`, implementing unified **`MYCP` v3** 160-byte fixed state + 9 packet families and **`MYRL` v1** room-code rendezvous/NAT punch/relay wire protocol) and **`menyoo-relay`** (dual-stack IPv4/IPv6 UDP room-code relay server, embedded inside `dxgi.dll` AND bundled standalone as **`relay\menyoo-relay.exe`**!).
+  - Added **4 seamless session modes** under **`Online (P2P Co-Op)`** (`0.00 ms` offline overhead): **`Create Room (6-Char Code)`** (auto-copies `K7M-9P2` to clipboard), **`Start Local Relay + Create Room`** (zero port setup!), **`Join by Room Code...`** (automatic UDP NAT hole-punching + transparent relay fallback + **`Auto-Teleport to Host on Join`**), plus existing LAN Auto-Discovery (`UDP 27016`), direct IPv4/IPv6 hosting, and `[::1]` loopback testing.
+  - Cross-platform wire architecture ready for **`[PC]` & `[PS5]`** peers (`PlatformTag` badges across nametags, compass pointers, chat, and race standings; see `docs/PS5_CROSSPLAY_ARCHITECTURE.md`).
+- **High-Fidelity Smooth Vehicle, Ped, Combat & Multi-Seat Sync (`src/coop.rs`, `src/hook.rs`, `src/trainer.rs`):**
+  - Added per-peer `SnapshotJitterBuffer<8>` (100 ms playout buffer, Hermite/linear interpolation, quaternion Slerp, 450 ms bounded dead-reckoning) with **3-tier velocity-blended correction** (`< 2.5 m` soft velocity blend, `2.5..6.0 m` smooth lerp, `> 6.0 m` hard snap) so remote cars glide smoothly with live suspension and collisions.
+  - Added live wheeled-vehicle **steering, throttle, brake & handbrake** replication (guarded strictly to wheeled road classes), edge-mirrored **headlights, high-beams, brake lights, sirens, horns & doors (`0..5`)**, and change-driven **`StateBagTracker`** sync for custom vehicle mods/paint/plates (`BagKind::VehicleAppearance`) and equipped MetaPed wardrobe outfits (`BagKind::PedAppearance`) via zero-allocation direct component walks and non-blocking `METAPED_ITEM_QUEUE`.
+  - Added live **Stand / Crouch / Prone** ped stance replication, 16-byte SIMD-aligned **upper-body aiming & shooting IK**, clean **ragdoll** trigger/recovery, **multi-seat passenger boarding** (suspending direct ped matrix/velocity writes while seated), mission-immune proxy ownership (`pop_type == 6`), and real **`Friendly Fire (PvP)`** weapon damage (`health_comp_set_health` + lethal ragdoll).
+- **TRUE Story Mode Co-Op (`Online → Story Mode Co-Op` — `src/coop.rs`, `src/hook.rs`, `src/menu.rs`, `src/render.rs`):**
+  - Added **`Story Mode Co-Op`** submenu synchronizing Host mission state, wanted level, yellow mission objective compass markers, prioritized `pop_type == 5` mission vehicles & enemies with shared **`MissionEnemyHit`** damage, **`Sync to Host's Mission Objective`**, **`Auto-Match Partner Protagonist`**, automatic **Cutscene Safety Guard** (pauses PvP & forced warps during Story cutscenes so scripts never desync), and **`Vote Skip Cutscene`** toasts.
+- **Fun Party Modes (`Online → Party Modes` — `src/coop.rs`, `src/hook.rs`, `src/menu.rs`, `src/render.rs`):**
+  - **`Start Chaos Together (Synced)`:** Broadcasts live Timed Randomizer events from Host to every connected player with the top-center Neon Countdown Bar + `CHAOS TOGETHER • LIVE` HUD pill.
+  - **`Start Waypoint Street Race`:** Launches a **`3... 2... 1... GO!`** race to the Host's Pause Map waypoint (with automatic `250 m` forward finish-line fallback when `< 30 m`) featuring live **`1st / 2nd / 3rd`** standings HUD & cyan `FINISH` compass marker.
+  - **`Start Car Sumo / Infected Tag`:** 3-minute **`[IT]`** crown tag match with proximity transfer (`<= 5 m`), countdown HUD, and `[IT]` badge.
+  - **`Sync Spooner Stunt Map to Friends`:** Streams all live Spooner ramps & props to connected friends in chunked batches.
+- **Instant "Together" HUD, Press `T` Live Chat & 6-Language Parity (`src/render.rs`, `src/lib.rs`, `config/languages/*.json`):**
+  - Added **Off-Screen Friend Compass** (screen-edge rotated directional arrows for friends, `[IT]` crown, yellow `OBJECTIVE`, and cyan `FINISH`, automatically clamped below top-right HUD pills and deduplicated against on-screen 3D nametags), **Press `T` Live In-Game Chat** (up to 6 fading bottom-left lines anchored cleanly above the minimap & toast stack, `0` syscalls when offline), 1-click **`Summon All Friends Here`** & **`Board Friend's Car`**, and top-right Room/Story/Race/Tag pills placed cleanly below the cash HUD.
+  - Synced all **6** language packs (`en-US`, `es-ES`, `fr-FR`, `pt-BR`, `tr-TR`, `zh-CN`) to **`3,307 / 3,307` (100%) parity** (`+141` keys each), and updated `scripts/install.ps1` firewall helper (`UDP 7788, 27016 & 27019`) & `scripts/package-release.ps1` POSIX Release ZIP builder.
+
+---
+
 ## v3.2.4 — Massive Community Bug-Fix Wave: DualSense Bluetooth, 8BitDo & Hall-Effect Anti-Scroll, Launcher `launch.ps1` Guard, Zero-Bounce Tire Grip, Head-Scale Hat/Food Fix, Clubs Weapons Unlock, Visible Co-Op Peers, Karma / Irredeemable, Persistent Favourites & Simplified Chinese (`zh-CN`)
 
 ### Schema v43 (`1,192` Built-In Definitions, `3,166 × 6` Language Packs, Zero Static `d3d12.dll` Import, `218/218` Tests PASS)

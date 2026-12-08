@@ -94,7 +94,7 @@ function Copy-ProxyDllSafe([string]$SrcDll, [string]$DstDll, [string]$TargetDir)
     }
 }
 
-$COOP_FW_RULE_NAME = "Menyoo DX12 P2P Co-Op (UDP 7788/27016)"
+$COOP_FW_RULE_NAME = "Menyoo DX12 P2P Co-Op (UDP 7788/27016/27019)"
 
 function Test-IsAdministrator {
     try {
@@ -122,7 +122,7 @@ function Invoke-CoopFirewallRule([switch]$Remove) {
         if ($Remove) {
             Write-Host "  [Firewall] Requesting Administrator permission to remove '$COOP_FW_RULE_NAME'..." -ForegroundColor Yellow
         } else {
-            Write-Host "  [Firewall] Requesting Administrator permission to allow Co-Op UDP ports 7788 & 27016..." -ForegroundColor Cyan
+            Write-Host "  [Firewall] Requesting Administrator permission to allow Co-Op UDP ports 7788, 27016 & 27019..." -ForegroundColor Cyan
         }
         try {
             $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", $flag)
@@ -131,7 +131,7 @@ function Invoke-CoopFirewallRule([switch]$Remove) {
                 if ($Remove) {
                     Write-Host "  [Firewall] Removed Windows Firewall rule '$COOP_FW_RULE_NAME'." -ForegroundColor Green
                 } else {
-                    Write-Host "  [Firewall] Allowed Inbound & Outbound UDP 7788, 27016 ('$COOP_FW_RULE_NAME')!" -ForegroundColor Green
+                    Write-Host "  [Firewall] Allowed Inbound & Outbound UDP 7788, 27016, 27019 ('$COOP_FW_RULE_NAME')!" -ForegroundColor Green
                 }
             } else {
                 Write-Host "  [Firewall] Elevated netsh exited with code $($proc.ExitCode)." -ForegroundColor Yellow
@@ -149,16 +149,16 @@ function Invoke-CoopFirewallRule([switch]$Remove) {
         return
     }
 
-    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=in action=allow protocol=UDP localport=7788,27016 enable=yes
+    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=in action=allow protocol=UDP localport=7788,27016,27019 enable=yes
     $rcIn = $LASTEXITCODE
-    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=out action=allow protocol=UDP localport=7788,27016 enable=yes
+    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=out action=allow protocol=UDP localport=7788,27016,27019 enable=yes
     $rcOutLocal = $LASTEXITCODE
-    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=out action=allow protocol=UDP remoteport=7788,27016 enable=yes
+    $null = & netsh advfirewall firewall add rule name="$COOP_FW_RULE_NAME" dir=out action=allow protocol=UDP remoteport=7788,27016,27019 enable=yes
     $rcOutRemote = $LASTEXITCODE
     if ($rcIn -ne 0 -or $rcOutLocal -ne 0 -or $rcOutRemote -ne 0) {
         throw "netsh advfirewall failed (in=$rcIn, outLocal=$rcOutLocal, outRemote=$rcOutRemote)"
     }
-    Write-Host "[Firewall] Added Inbound & Outbound UDP 7788, 27016 rules '$COOP_FW_RULE_NAME'." -ForegroundColor Green
+    Write-Host "[Firewall] Added Inbound & Outbound UDP 7788, 27016, 27019 rules '$COOP_FW_RULE_NAME'." -ForegroundColor Green
 }
 
 function Show-Banner {
@@ -233,7 +233,7 @@ function Ensure-Built {
         Write-Host ""
         Write-Host "   Starting with v3.1.9+, the public GitHub repo contains ONLY the open-source" -ForegroundColor Gray
         Write-Host "   Plugin SDK, scripts, languages & installer — 'dxgi.dll' is prebuilt inside:" -ForegroundColor Gray
-        Write-Host "     -> Menyoo-DX12-v3.2.4-Windows-x64.zip  (no Rust/Cargo required!)" -ForegroundColor Cyan
+        Write-Host "     -> Menyoo-DX12-v3.3.0-Windows-x64.zip  (no Rust/Cargo required!)" -ForegroundColor Cyan
         Write-Host "     -> $releasesUrl" -ForegroundColor Cyan
         Write-Host ""
         if (-not $NonInteractive) {
@@ -242,7 +242,7 @@ function Ensure-Built {
                 try { Start-Process $releasesUrl } catch {}
             }
         }
-        throw "Missing prebuilt dxgi.dll in '$RepoRoot'. Download 'Menyoo-DX12-v3.2.4-Windows-x64.zip' from $releasesUrl and extract it before running Install-Menyoo.cmd."
+        throw "Missing prebuilt dxgi.dll in '$RepoRoot'. Download 'Menyoo-DX12-v3.3.0-Windows-x64.zip' from $releasesUrl and extract it before running Install-Menyoo.cmd."
     }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         if ($RequirePreview) {
@@ -1827,7 +1827,7 @@ if ($Interactive -and (-not $GameDir) -and (-not $InstallDir) -and (-not $Launch
     Write-Host "   [1] Install into ANY DirectX 12 game or runner (drop-in dxgi.dll)" -ForegroundColor Green
     Write-Host "   [2] Launch Standalone Desktop Preview (test UI without a game)" -ForegroundColor Cyan
     Write-Host "   [3] Uninstall Menyoo DX12 (auto-detect or pick folder)" -ForegroundColor Yellow
-    Write-Host "   [4] Allow Co-Op UDP Ports (7788 & 27016) in Windows Firewall [Optional]" -ForegroundColor Magenta
+    Write-Host "   [4] Allow Co-Op UDP Ports (7788, 27016 & 27019) in Windows Firewall [Optional]" -ForegroundColor Magenta
     Write-Host ""
     $choice = Read-Host "  Enter 1, 2, 3, or 4"
     switch ($choice.Trim()) {
